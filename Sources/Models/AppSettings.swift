@@ -5,10 +5,11 @@ import SwiftUI
 final class AppSettings: ObservableObject {
     static let shared = AppSettings()
 
-    // V2 key ensures upgrades from v1.0.0 immediately default to 32 threads for 5G
     @AppStorage("defaultThreadCountV2") var defaultThreadCount: Int = 32
     @AppStorage("maxConcurrentDownloads") var maxConcurrentDownloads: Int = 3
     @AppStorage("keepScreenAwake") var keepScreenAwake: Bool = true
+    @AppStorage("backgroundKeepAlive") var backgroundKeepAlive: Bool = true
+    @AppStorage("clipboardAutoDetect") var clipboardAutoDetect: Bool = true
     @AppStorage("adBlockerEnabled") var adBlockerEnabled: Bool = true
     @AppStorage("desktopModeEnabled") var desktopModeEnabled: Bool = false
     @AppStorage("autoRetryCount") var autoRetryCount: Int = 4

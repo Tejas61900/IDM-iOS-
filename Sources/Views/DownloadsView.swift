@@ -9,9 +9,15 @@ enum DownloadFilter: String, CaseIterable, Identifiable {
 }
 
 struct DownloadsView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var manager = DownloadManager.shared
+    @ObservedObject var settings = AppSettings.shared
+
     @State private var filter: DownloadFilter = .all
     @State private var showAddSheet = false
+    @State private var prefillURL: String = ""
+    @State private var detectedClipboardURL: String?
+    @State private var lastDismissedClipboardURL: String?
 
     private var filteredItems: [DownloadItem] {
         switch filter {
@@ -33,6 +39,10 @@ struct DownloadsView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                if let clipURL = detectedClipboardURL {
+                    clipboardBanner(clipURL)
+                }
+
                 Picker("Filter", selection: $filter) {
                     ForEach(DownloadFilter.allCases) { item in
                         Text(item.rawValue).tag(item)
@@ -98,6 +108,7 @@ struct DownloadsView: View {
 
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
+                        prefillURL = ""
                         showAddSheet = true
                     } label: {
                         Image(systemName: "plus.circle.fill")
@@ -106,9 +117,77 @@ struct DownloadsView: View {
                 }
             }
             .sheet(isPresented: $showAddSheet) {
-                AddDownloadSheet()
+                AddDownloadSheet(initialURL: prefillURL)
+            }
+            .onAppear {
+                checkClipboardForURL()
+            }
+            .onChange(of: scenePhase) { newPhase in
+                if newPhase == .active {
+                    checkClipboardForURL()
+                }
             }
         }
+    }
+
+    private func clipboardBanner(_ urlStr: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "link.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.cyan)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Link in Clipboard")
+                    .font(.caption.bold())
+                Text(urlStr)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            Button("Download") {
+                prefillURL = urlStr
+                lastDismissedClipboardURL = urlStr
+                detectedClipboardURL = nil
+                showAddSheet = true
+            }
+            .font(.caption.bold())
+            .buttonStyle(.borderedProminent)
+            .tint(.cyan)
+            .foregroundStyle(.black)
+
+            Button {
+                lastDismissedClipboardURL = urlStr
+                detectedClipboardURL = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.cyan.opacity(0.14))
+    }
+
+    private func checkClipboardForURL() {
+        guard settings.clipboardAutoDetect else {
+            detectedClipboardURL = nil
+            return
+        }
+        guard UIPasteboard.general.hasURLs || UIPasteboard.general.hasStrings,
+              let raw = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              url.host != nil else {
+            return
+        }
+        guard raw != lastDismissedClipboardURL else { return }
+        detectedClipboardURL = raw
     }
 }
 
@@ -151,7 +230,6 @@ struct DownloadRowView: View {
                 ProgressView(value: item.progress)
                     .tint(item.status == .failed ? .red : .cyan)
 
-                // Per-thread segmented mini bars (crisp layout for up to 32 threads)
                 if item.kind == .http && item.chunks.count > 1 && item.status == .downloading {
                     HStack(spacing: item.chunks.count > 16 ? 1 : 2) {
                         ForEach(item.chunks) { chunk in

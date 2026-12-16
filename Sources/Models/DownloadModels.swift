@@ -50,6 +50,7 @@ struct DownloadItem: Identifiable, Codable, Equatable {
     var localFilePath: String?
     var referer: String?
     var userAgent: String?
+    var cookieHeader: String?
     var errorMessage: String?
     var createdAt: Date
 
@@ -71,6 +72,7 @@ struct DownloadItem: Identifiable, Codable, Equatable {
         localFilePath: String? = nil,
         referer: String? = nil,
         userAgent: String? = nil,
+        cookieHeader: String? = nil,
         errorMessage: String? = nil,
         createdAt: Date = Date()
     ) {
@@ -91,6 +93,7 @@ struct DownloadItem: Identifiable, Codable, Equatable {
         self.localFilePath = localFilePath
         self.referer = referer
         self.userAgent = userAgent
+        self.cookieHeader = cookieHeader
         self.errorMessage = errorMessage
         self.createdAt = createdAt
     }
@@ -145,6 +148,45 @@ struct HLSVariant: Identifiable, Hashable {
     let bandwidth: Int
     let resolution: String?
     let label: String
+}
+
+struct BookmarkItem: Identifiable, Codable, Equatable {
+    let id: UUID
+    var title: String
+    var urlString: String
+    var createdAt: Date
+
+    init(id: UUID = UUID(), title: String, urlString: String, createdAt: Date = Date()) {
+        self.id = id
+        self.title = title
+        self.urlString = urlString
+        self.createdAt = createdAt
+    }
+}
+
+enum CookieFormatter {
+    static func header(for cookies: [HTTPCookie], matching url: URL) -> String? {
+        guard let host = url.host?.lowercased() else { return nil }
+        let path = url.path.isEmpty ? "/" : url.path
+        let isSecure = url.scheme?.lowercased() == "https"
+
+        let matching = cookies.filter { cookie in
+            if cookie.isSecure && !isSecure { return false }
+            let domain = cookie.domain.lowercased()
+            let domainMatches: Bool
+            if domain.hasPrefix(".") {
+                let bare = String(domain.dropFirst())
+                domainMatches = host == bare || host.hasSuffix(domain)
+            } else {
+                domainMatches = host == domain || host.hasSuffix(".\(domain)")
+            }
+            guard domainMatches else { return false }
+            return path.hasPrefix(cookie.path) || cookie.path == "/"
+        }
+
+        guard !matching.isEmpty else { return nil }
+        return matching.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    }
 }
 
 enum Formatters {

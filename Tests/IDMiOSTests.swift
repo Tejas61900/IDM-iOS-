@@ -44,6 +44,30 @@ final class IDMiOSTests: XCTestCase {
         XCTAssertEqual(resolved, "Ubuntu_24_04_ISO.zip")
     }
 
+    func testCookieHeaderMatching() {
+        let cookie1 = HTTPCookie(properties: [
+            .domain: ".example.com",
+            .path: "/",
+            .name: "session",
+            .value: "abc123",
+            .secure: "TRUE"
+        ])!
+        let cookie2 = HTTPCookie(properties: [
+            .domain: "other.com",
+            .path: "/",
+            .name: "other",
+            .value: "xyz"
+        ])!
+
+        let httpsURL = URL(string: "https://dl.example.com/files/video.mp4")!
+        let header = CookieFormatter.header(for: [cookie1, cookie2], matching: httpsURL)
+        XCTAssertEqual(header, "session=abc123")
+
+        let httpURL = URL(string: "http://dl.example.com/files/video.mp4")!
+        let insecureHeader = CookieFormatter.header(for: [cookie1], matching: httpURL)
+        XCTAssertNil(insecureHeader)
+    }
+
     func testHLSMasterPlaylistParsing() {
         let hls = HLSDownloader()
         let m3u8 = """

@@ -20,10 +20,10 @@ final class MultiThreadDownloader {
         self.probeSession = URLSession(configuration: config)
     }
 
-    func probe(url: URL, referer: String?, userAgent: String?) async throws -> ProbeResult {
+    func probe(url: URL, referer: String?, userAgent: String?, cookieHeader: String? = nil) async throws -> ProbeResult {
         var headReq = URLRequest(url: url)
         headReq.httpMethod = "HEAD"
-        applyHeaders(&headReq, referer: referer, userAgent: userAgent)
+        applyHeaders(&headReq, referer: referer, userAgent: userAgent, cookieHeader: cookieHeader)
 
         if let (_, response) = try? await probeSession.data(for: headReq),
            let http = response as? HTTPURLResponse,
@@ -43,11 +43,11 @@ final class MultiThreadDownloader {
             }
         }
 
-        // Fallback: GET Range: bytes=0-0 (handles servers that block HEAD or hide Content-Disposition on HEAD)
+        // Fallback: GET Range: bytes=0-0
         var rangeReq = URLRequest(url: url)
         rangeReq.httpMethod = "GET"
         rangeReq.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        applyHeaders(&rangeReq, referer: referer, userAgent: userAgent)
+        applyHeaders(&rangeReq, referer: referer, userAgent: userAgent, cookieHeader: cookieHeader)
 
         let (_, response) = try await probeSession.data(for: rangeReq)
         if let http = response as? HTTPURLResponse {
@@ -75,8 +75,6 @@ final class MultiThreadDownloader {
             return [ChunkProgress(id: 0, startByte: 0, endByte: end, downloadedBytes: 0, isCompleted: false)]
         }
 
-        // Ensure each chunk is at least 128 KB so tiny files don't waste overhead,
-        // while 4 MB+ files immediately saturate all 32 threads on 5G.
         let maxUsefulThreads = Int(max(1, totalBytes / 131_072))
         let count = min(min(max(1, threadCount), 32), maxUsefulThreads)
         let chunkSize = totalBytes / Int64(count)
@@ -110,7 +108,12 @@ final class MultiThreadDownloader {
         var targetURL = item.url
 
         if chunks.isEmpty {
-            let probeResult = try await probe(url: item.url, referer: item.referer, userAgent: item.userAgent)
+            let probeResult = try await probe(
+                url: item.url,
+                referer: item.referer,
+                userAgent: item.userAgent,
+                cookieHeader: item.cookieHeader
+            )
             totalBytes = probeResult.totalBytes
             supportsRange = probeResult.supportsRange
             targetURL = probeResult.finalURL
@@ -121,7 +124,6 @@ final class MultiThreadDownloader {
             await onChunksInitialized(chunks, totalBytes, supportsRange, item.hasCustomFilename ? nil : resolvedFilename)
         }
 
-        // Sync existing partial file sizes on disk before resuming
         for idx in chunks.indices {
             let partURL = tempDirectory.appendingPathComponent("chunk_\(chunks[idx].id).part")
             if let attrs = try? FileManager.default.attributesOfItem(atPath: partURL.path),
@@ -141,7 +143,6 @@ final class MultiThreadDownloader {
 
         let state = ProgressCoordinator(chunks: chunks)
 
-        // Speed reporting loop
         let speedTask = Task {
             var lastBytes = await state.totalDownloaded()
             var lastTime = Date()
@@ -160,8 +161,6 @@ final class MultiThreadDownloader {
 
         defer { speedTask.cancel() }
 
-        // Dedicated high-throughput delegate session supporting 32 parallel connections
-        // and native Data-buffer streaming (no byte-by-byte Swift overhead).
         let streamDelegate = ChunkStreamSession(maxConnections: 32)
         defer { streamDelegate.invalidate() }
 
@@ -174,6 +173,7 @@ final class MultiThreadDownloader {
                         supportsRange: supportsRange,
                         referer: item.referer,
                         userAgent: item.userAgent,
+                        cookieHeader: item.cookieHeader,
                         tempDirectory: tempDirectory,
                         maxRetries: maxRetries,
                         streamDelegate: streamDelegate,
@@ -200,6 +200,7 @@ final class MultiThreadDownloader {
         supportsRange: Bool,
         referer: String?,
         userAgent: String?,
+        cookieHeader: String?,
         tempDirectory: URL,
         maxRetries: Int,
         streamDelegate: ChunkStreamSession,
@@ -217,6 +218,7 @@ final class MultiThreadDownloader {
                     url: url,
                     referer: referer,
                     userAgent: userAgent,
+                    cookieHeader: cookieHeader,
                     tempDirectory: tempDirectory,
                     streamDelegate: streamDelegate,
                     state: state
@@ -244,6 +246,7 @@ final class MultiThreadDownloader {
         url: URL,
         referer: String?,
         userAgent: String?,
+        cookieHeader: String?,
         tempDirectory: URL,
         streamDelegate: ChunkStreamSession,
         state: ProgressCoordinator
@@ -258,7 +261,7 @@ final class MultiThreadDownloader {
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        applyHeaders(&request, referer: referer, userAgent: userAgent)
+        applyHeaders(&request, referer: referer, userAgent: userAgent, cookieHeader: cookieHeader)
 
         if supportsRange && endByte >= startByte {
             let rangeStart = startByte + alreadyDownloaded
@@ -309,7 +312,7 @@ final class MultiThreadDownloader {
         }
     }
 
-    private func applyHeaders(_ request: inout URLRequest, referer: String?, userAgent: String?) {
+    private func applyHeaders(_ request: inout URLRequest, referer: String?, userAgent: String?, cookieHeader: String?) {
         if let ua = userAgent, !ua.isEmpty {
             request.setValue(ua, forHTTPHeaderField: "User-Agent")
         } else {
@@ -321,6 +324,9 @@ final class MultiThreadDownloader {
         if let referer, !referer.isEmpty {
             request.setValue(referer, forHTTPHeaderField: "Referer")
         }
+        if let cookieHeader, !cookieHeader.isEmpty {
+            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
     }
 
     func resolveFilename(
@@ -329,10 +335,8 @@ final class MultiThreadDownloader {
         finalURL: URL,
         mimeType: String?
     ) -> String? {
-        // 1. Highest priority: Content-Disposition (RFC 5987 filename* or standard filename=)
         var candidate = parseContentDisposition(contentDisposition)
 
-        // 2. Next: final redirected URL's lastPathComponent (if meaningful)
         if candidate == nil || isGenericFilename(candidate!) {
             let urlName = finalURL.lastPathComponent.removingPercentEncoding ?? finalURL.lastPathComponent
             if !urlName.isEmpty && urlName != "/" && !isGenericFilename(urlName) {
@@ -340,7 +344,6 @@ final class MultiThreadDownloader {
             }
         }
 
-        // 3. Next: URLResponse.suggestedFilename (often ignores Content-Disposition UTF-8, good fallback)
         if (candidate == nil || isGenericFilename(candidate!)),
            let suggested = suggestedFilename?.removingPercentEncoding ?? suggestedFilename,
            !suggested.isEmpty,
@@ -349,7 +352,6 @@ final class MultiThreadDownloader {
             candidate = suggested
         }
 
-        // 4. Fallback to finalURL lastPathComponent even if generic
         if candidate == nil {
             let fallback = finalURL.lastPathComponent.removingPercentEncoding ?? finalURL.lastPathComponent
             if !fallback.isEmpty && fallback != "/" {
@@ -361,12 +363,10 @@ final class MultiThreadDownloader {
             return nil
         }
 
-        // Strip stray query params if any leaked into filename
         if let qIdx = finalName.firstIndex(of: "?") {
             finalName = String(finalName[..<qIdx])
         }
 
-        // Append extension from MIME type if missing
         let ext = (finalName as NSString).pathExtension
         if ext.isEmpty, let mime = mimeType?.lowercased(), !mime.isEmpty,
            mime != "application/octet-stream", mime != "binary/octet-stream" {
@@ -382,7 +382,6 @@ final class MultiThreadDownloader {
         guard let header, !header.isEmpty else { return nil }
         let parts = header.components(separatedBy: ";")
 
-        // Prefer RFC 5987 filename*=UTF-8''...
         for part in parts {
             let trimmed = part.trimmingCharacters(in: .whitespaces)
             if trimmed.lowercased().hasPrefix("filename*=") {
@@ -398,7 +397,6 @@ final class MultiThreadDownloader {
             }
         }
 
-        // Standard filename="..."
         for part in parts {
             let trimmed = part.trimmingCharacters(in: .whitespaces)
             if trimmed.lowercased().hasPrefix("filename=") {
@@ -450,8 +448,6 @@ final class MultiThreadDownloader {
     }
 }
 
-/// High-throughput URLSessionDataDelegate wrapper that streams native Data buffers
-/// directly to disk without per-byte AsyncBytes iteration overhead.
 private final class ChunkStreamSession: NSObject, URLSessionDataDelegate {
     private struct TaskHandler {
         let onData: (Data) throws -> Void

@@ -25,8 +25,8 @@ final class HLSDownloader {
         self.session = URLSession(configuration: config)
     }
 
-    func fetchVariants(from url: URL, referer: String?, userAgent: String?) async throws -> [HLSVariant] {
-        let text = try await fetchText(url: url, referer: referer, userAgent: userAgent)
+    func fetchVariants(from url: URL, referer: String?, userAgent: String?, cookieHeader: String? = nil) async throws -> [HLSVariant] {
+        let text = try await fetchText(url: url, referer: referer, userAgent: userAgent, cookieHeader: cookieHeader)
         return parseMasterPlaylist(text, baseURL: url)
     }
 
@@ -111,12 +111,12 @@ final class HLSDownloader {
         try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
 
         var playlistURL = item.url
-        var text = try await fetchText(url: playlistURL, referer: item.referer, userAgent: item.userAgent)
+        var text = try await fetchText(url: playlistURL, referer: item.referer, userAgent: item.userAgent, cookieHeader: item.cookieHeader)
 
         let variants = parseMasterPlaylist(text, baseURL: playlistURL)
         if let best = variants.first {
             playlistURL = best.url
-            text = try await fetchText(url: playlistURL, referer: item.referer, userAgent: item.userAgent)
+            text = try await fetchText(url: playlistURL, referer: item.referer, userAgent: item.userAgent, cookieHeader: item.cookieHeader)
         }
 
         let playlist = parseMediaPlaylist(text, baseURL: playlistURL)
@@ -129,7 +129,7 @@ final class HLSDownloader {
 
         let initFileURL = tempDirectory.appendingPathComponent("init.mp4")
         if let initURL = playlist.initSegmentURL, !FileManager.default.fileExists(atPath: initFileURL.path) {
-            let data = try await fetchData(url: initURL, referer: item.referer, userAgent: item.userAgent)
+            let data = try await fetchData(url: initURL, referer: item.referer, userAgent: item.userAgent, cookieHeader: item.cookieHeader)
             try data.write(to: initFileURL)
         }
 
@@ -166,10 +166,10 @@ final class HLSDownloader {
                         return
                     }
 
-                    var data = try await self.fetchDataWithRetry(url: seg.url, referer: item.referer, userAgent: item.userAgent)
+                    var data = try await self.fetchDataWithRetry(url: seg.url, referer: item.referer, userAgent: item.userAgent, cookieHeader: item.cookieHeader)
                     if let keyURL = seg.keyURL, let iv = seg.iv {
                         let keyData = try await keyCache.key(for: keyURL) {
-                            try await self.fetchDataWithRetry(url: keyURL, referer: item.referer, userAgent: item.userAgent)
+                            try await self.fetchDataWithRetry(url: keyURL, referer: item.referer, userAgent: item.userAgent, cookieHeader: item.cookieHeader)
                         }
                         if let decrypted = self.decryptAES128(data: data, key: keyData, iv: iv) {
                             data = decrypted
@@ -220,20 +220,20 @@ final class HLSDownloader {
         return outputURL
     }
 
-    private func fetchText(url: URL, referer: String?, userAgent: String?) async throws -> String {
-        let data = try await fetchDataWithRetry(url: url, referer: referer, userAgent: userAgent)
+    private func fetchText(url: URL, referer: String?, userAgent: String?, cookieHeader: String?) async throws -> String {
+        let data = try await fetchDataWithRetry(url: url, referer: referer, userAgent: userAgent, cookieHeader: cookieHeader)
         guard let str = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) else {
             throw URLError(.cannotDecodeRawData)
         }
         return str
     }
 
-    private func fetchDataWithRetry(url: URL, referer: String?, userAgent: String?) async throws -> Data {
+    private func fetchDataWithRetry(url: URL, referer: String?, userAgent: String?, cookieHeader: String?) async throws -> Data {
         var attempt = 0
         while true {
             try Task.checkCancellation()
             do {
-                return try await fetchData(url: url, referer: referer, userAgent: userAgent)
+                return try await fetchData(url: url, referer: referer, userAgent: userAgent, cookieHeader: cookieHeader)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -244,7 +244,7 @@ final class HLSDownloader {
         }
     }
 
-    private func fetchData(url: URL, referer: String?, userAgent: String?) async throws -> Data {
+    private func fetchData(url: URL, referer: String?, userAgent: String?, cookieHeader: String?) async throws -> Data {
         var req = URLRequest(url: url)
         req.setValue(
             userAgent ?? "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
@@ -252,6 +252,9 @@ final class HLSDownloader {
         )
         if let referer, !referer.isEmpty {
             req.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+        if let cookieHeader, !cookieHeader.isEmpty {
+            req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
         let (data, response) = try await session.data(for: req)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {

@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct ContentView: View {
-    @StateObject private var browserVM = BrowserViewModel()
+    @StateObject private var tabManager = BrowserTabManager()
     @ObservedObject private var downloadManager = DownloadManager.shared
     @State private var selectedTab: Int = 0
 
@@ -18,7 +18,7 @@ struct ContentView: View {
                 .badge(activeCount > 0 ? activeCount : 0)
                 .tag(0)
 
-            WebBrowserView(viewModel: browserVM) {
+            WebBrowserView(tabManager: tabManager) {
                 selectedTab = 0
             }
             .tabItem {
@@ -33,8 +33,7 @@ struct ContentView: View {
                 .tag(2)
 
             SettingsView {
-                browserVM.refreshAdBlockerState()
-                browserVM.applyUserAgent()
+                tabManager.refreshAllTabSettings()
             }
             .tabItem {
                 Label("Settings", systemImage: "gearshape.fill")

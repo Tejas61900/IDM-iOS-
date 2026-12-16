@@ -29,7 +29,9 @@ struct SettingsView: View {
 
                     Stepper("Max Concurrent Downloads: \(settings.maxConcurrentDownloads)", value: $settings.maxConcurrentDownloads, in: 1...5)
                     Stepper("Auto-Retry Attempts: \(settings.autoRetryCount)", value: $settings.autoRetryCount, in: 0...10)
-                    Toggle("Keep Screen Awake During Downloads", isOn: $settings.keepScreenAwake)
+                    Toggle("Background Keep-Alive", isOn: $settings.backgroundKeepAlive)
+                    Toggle("Keep Screen Awake", isOn: $settings.keepScreenAwake)
+                    Toggle("Clipboard Link Auto-Detect", isOn: $settings.clipboardAutoDetect)
                 }
 
                 Section("Built-in Browser") {
@@ -51,7 +53,7 @@ struct SettingsView: View {
                     HStack {
                         Text("App")
                         Spacer()
-                        Text("IDM iOS v1.1.0")
+                        Text("IDM iOS v1.2.0")
                             .foregroundStyle(.secondary)
                     }
                     HStack {

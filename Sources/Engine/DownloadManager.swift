@@ -36,7 +36,7 @@ final class DownloadManager: ObservableObject {
 
     private init() {
         loadItems()
-        updateIdleTimer()
+        updateRuntimeAssertions()
     }
 
     func enqueue(
@@ -45,7 +45,8 @@ final class DownloadManager: ObservableObject {
         hasCustomFilename: Bool = false,
         threadCount: Int? = nil,
         referer: String? = nil,
-        userAgent: String? = nil
+        userAgent: String? = nil,
+        cookieHeader: String? = nil
     ) {
         let isHLS = url.pathExtension.lowercased() == "m3u8" || url.absoluteString.lowercased().contains(".m3u8")
         let provided = filename?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -61,12 +62,17 @@ final class DownloadManager: ObservableObject {
             status: .queued,
             threadCount: min(max(1, threads), 32),
             referer: referer,
-            userAgent: userAgent
+            userAgent: userAgent,
+            cookieHeader: cookieHeader
         )
 
         items.insert(item, at: 0)
         saveItems()
         processQueue()
+    }
+
+    func fetchHLSVariants(url: URL, referer: String?, userAgent: String?, cookieHeader: String?) async -> [HLSVariant] {
+        (try? await hlsDownloader.fetchVariants(from: url, referer: referer, userAgent: userAgent, cookieHeader: cookieHeader)) ?? []
     }
 
     func pause(_ id: UUID) {
@@ -77,7 +83,7 @@ final class DownloadManager: ObservableObject {
             items[idx].speedBytesPerSec = 0
             saveItems()
         }
-        updateIdleTimer()
+        updateRuntimeAssertions()
         processQueue()
     }
 
@@ -107,7 +113,7 @@ final class DownloadManager: ObservableObject {
             items.remove(at: idx)
             saveItems()
         }
-        updateIdleTimer()
+        updateRuntimeAssertions()
         processQueue()
     }
 
@@ -121,7 +127,7 @@ final class DownloadManager: ObservableObject {
             }
         }
         saveItems()
-        updateIdleTimer()
+        updateRuntimeAssertions()
     }
 
     func clearCompleted() {
@@ -144,7 +150,7 @@ final class DownloadManager: ObservableObject {
         let maxConcurrent = max(1, AppSettings.shared.maxConcurrentDownloads)
         let runningCount = activeTasks.count
         guard runningCount < maxConcurrent else {
-            updateIdleTimer()
+            updateRuntimeAssertions()
             return
         }
 
@@ -154,7 +160,7 @@ final class DownloadManager: ObservableObject {
         for item in candidates {
             startDownload(item)
         }
-        updateIdleTimer()
+        updateRuntimeAssertions()
     }
 
     private func startDownload(_ item: DownloadItem) {
@@ -165,7 +171,7 @@ final class DownloadManager: ObservableObject {
             await self.runDownload(id: item.id)
         }
         activeTasks[item.id] = task
-        updateIdleTimer()
+        updateRuntimeAssertions()
     }
 
     private func runDownload(id: UUID) async {
@@ -250,13 +256,14 @@ final class DownloadManager: ObservableObject {
         }
 
         activeTasks[id] = nil
-        updateIdleTimer()
+        updateRuntimeAssertions()
         processQueue()
     }
 
-    private func updateIdleTimer() {
+    private func updateRuntimeAssertions() {
         let hasActive = !activeTasks.isEmpty
         UIApplication.shared.isIdleTimerDisabled = AppSettings.shared.keepScreenAwake && hasActive
+        BackgroundKeepAlive.shared.setActive(AppSettings.shared.backgroundKeepAlive && hasActive)
     }
 
     private func inferFilename(from url: URL, isHLS: Bool) -> String {

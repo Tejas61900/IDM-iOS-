@@ -7,12 +7,17 @@ struct PendingDownloadPrompt: Identifiable {
     let url: URL
     let suggestedFilename: String
     let referer: String?
+    let userAgent: String?
+    let cookieHeader: String?
 }
 
 @MainActor
-final class BrowserViewModel: NSObject, ObservableObject {
-    @Published var urlText: String = AppSettings.shared.homepageURL
-    @Published var pageTitle: String = "Browser"
+final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
+    let id = UUID()
+    let isPrivate: Bool
+
+    @Published var urlText: String
+    @Published var pageTitle: String
     @Published var canGoBack: Bool = false
     @Published var canGoForward: Bool = false
     @Published var isLoading: Bool = false
@@ -26,10 +31,18 @@ final class BrowserViewModel: NSObject, ObservableObject {
     private var compiledRuleList: WKContentRuleList?
     private let filenameResolver = MultiThreadDownloader()
 
-    override init() {
+    init(initialURLString: String? = nil, isPrivate: Bool = false) {
+        self.isPrivate = isPrivate
+        let startURL = initialURLString ?? AppSettings.shared.homepageURL
+        self.urlText = startURL
+        self.pageTitle = isPrivate ? "Private Tab" : "New Tab"
+
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
+        if isPrivate {
+            config.websiteDataStore = .nonPersistent()
+        }
 
         let userContent = WKUserContentController()
         let script = WKUserScript(
@@ -51,7 +64,7 @@ final class BrowserViewModel: NSObject, ObservableObject {
         setupObservers()
         compileAdBlocker()
 
-        if let initialURL = URL(string: AppSettings.shared.homepageURL) {
+        if let initialURL = URL(string: startURL) {
             webView.load(URLRequest(url: initialURL))
         }
     }
@@ -85,6 +98,20 @@ final class BrowserViewModel: NSObject, ObservableObject {
         } else {
             webView.reload()
         }
+    }
+
+    func cookieHeader(for url: URL) async -> String? {
+        let store = webView.configuration.websiteDataStore.httpCookieStore
+        let cookies: [HTTPCookie] = await withCheckedContinuation { continuation in
+            store.getAllCookies { list in
+                continuation.resume(returning: list)
+            }
+        }
+        return CookieFormatter.header(for: cookies, matching: url)
+    }
+
+    func currentUserAgent() -> String? {
+        webView.customUserAgent
     }
 
     func applyUserAgent() {
@@ -129,7 +156,8 @@ final class BrowserViewModel: NSObject, ObservableObject {
             },
             webView.observe(\.title, options: .new) { [weak self] view, _ in
                 Task { @MainActor in
-                    self?.pageTitle = view.title?.isEmpty == false ? view.title! : "Browser"
+                    guard let self else { return }
+                    self.pageTitle = view.title?.isEmpty == false ? view.title! : (self.isPrivate ? "Private Tab" : "Browser")
                 }
             },
             webView.observe(\.canGoBack, options: .new) { [weak self] view, _ in
@@ -234,10 +262,13 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
                     finalURL: url,
                     mimeType: mimeType
                 ) ?? (suggested ?? url.lastPathComponent)
+                let cookieHeader = await self.cookieHeader(for: url)
                 self.pendingPrompt = PendingDownloadPrompt(
                     url: url,
                     suggestedFilename: resolved,
-                    referer: self.webView.url?.absoluteString
+                    referer: self.webView.url?.absoluteString,
+                    userAgent: self.currentUserAgent(),
+                    cookieHeader: cookieHeader
                 )
             }
             decisionHandler(.cancel)
