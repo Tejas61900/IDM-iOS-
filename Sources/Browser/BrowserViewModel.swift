@@ -24,6 +24,7 @@ final class BrowserViewModel: NSObject, ObservableObject {
     let webView: WKWebView
     private var observations: [NSKeyValueObservation] = []
     private var compiledRuleList: WKContentRuleList?
+    private let filenameResolver = MultiThreadDownloader()
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -155,16 +156,27 @@ extension BrowserViewModel: WKScriptMessageHandler {
               let url = URL(string: urlStr) else {
             return
         }
-        let title = (body["title"] as? String) ?? ""
+        let title = (body["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let mime = (body["mime"] as? String) ?? ""
         let isHLS = urlStr.lowercased().contains(".m3u8") || mime.lowercased().contains("mpegurl")
 
         Task { @MainActor in
             if !self.detectedMedia.contains(where: { $0.url == url }) {
-                let fallbackTitle = url.lastPathComponent.isEmpty ? "Media Stream" : url.lastPathComponent
+                let rawLast = url.lastPathComponent.removingPercentEncoding ?? url.lastPathComponent
+                let genericNames: Set<String> = ["index.m3u8", "master.m3u8", "playlist.m3u8", "videoplayback", "stream", "file", "download", ""]
+                let displayTitle: String
+                if genericNames.contains(rawLast.lowercased()) && !title.isEmpty {
+                    let ext = isHLS ? "mp4" : (url.pathExtension.isEmpty ? "mp4" : url.pathExtension)
+                    displayTitle = "\(title).\(ext)"
+                } else if !rawLast.isEmpty {
+                    displayTitle = rawLast
+                } else {
+                    displayTitle = title.isEmpty ? "Media Stream" : title
+                }
+
                 let media = DetectedMedia(
                     url: url,
-                    title: title.isEmpty ? fallbackTitle : "\(title) - \(fallbackTitle)",
+                    title: displayTitle,
                     mimeType: mime,
                     isHLS: isHLS,
                     pageURL: self.webView.url
@@ -199,11 +211,13 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
         let ext = url.pathExtension.lowercased()
         let downloadableExts: Set<String> = ["zip", "rar", "7z", "tar", "gz", "ipa", "apk", "iso", "dmg", "exe", "mp4", "mkv", "mov", "mp3", "m4a", "pdf", "epub"]
 
+        var contentDisposition: String?
         var isAttachment = false
-        if let http = navigationResponse.response as? HTTPURLResponse,
-           let disposition = http.value(forHTTPHeaderField: "Content-Disposition")?.lowercased(),
-           disposition.contains("attachment") {
-            isAttachment = true
+        if let http = navigationResponse.response as? HTTPURLResponse {
+            contentDisposition = http.value(forHTTPHeaderField: "Content-Disposition")
+            if let disp = contentDisposition?.lowercased(), disp.contains("attachment") {
+                isAttachment = true
+            }
         }
 
         let isDownloadable = isAttachment
@@ -211,11 +225,18 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
             || (!navigationResponse.canShowMIMEType && !mime.contains("html"))
 
         if isDownloadable {
-            let suggested = navigationResponse.response.suggestedFilename ?? url.lastPathComponent
+            let suggested = navigationResponse.response.suggestedFilename
+            let mimeType = navigationResponse.response.mimeType
             Task { @MainActor in
+                let resolved = self.filenameResolver.resolveFilename(
+                    contentDisposition: contentDisposition,
+                    suggestedFilename: suggested,
+                    finalURL: url,
+                    mimeType: mimeType
+                ) ?? (suggested ?? url.lastPathComponent)
                 self.pendingPrompt = PendingDownloadPrompt(
                     url: url,
-                    suggestedFilename: suggested,
+                    suggestedFilename: resolved,
                     referer: self.webView.url?.absoluteString
                 )
             }

@@ -36,6 +36,7 @@ struct DownloadItem: Identifiable, Codable, Equatable {
     let id: UUID
     var url: URL
     var filename: String
+    var hasCustomFilename: Bool
     var kind: DownloadKind
     var status: DownloadStatus
     var totalBytes: Int64
@@ -56,12 +57,13 @@ struct DownloadItem: Identifiable, Codable, Equatable {
         id: UUID = UUID(),
         url: URL,
         filename: String,
+        hasCustomFilename: Bool = false,
         kind: DownloadKind = .http,
         status: DownloadStatus = .queued,
         totalBytes: Int64 = -1,
         downloadedBytes: Int64 = 0,
         speedBytesPerSec: Double = 0,
-        threadCount: Int = 8,
+        threadCount: Int = 32,
         supportsRange: Bool = false,
         chunks: [ChunkProgress] = [],
         hlsTotalSegments: Int = 0,
@@ -75,6 +77,7 @@ struct DownloadItem: Identifiable, Codable, Equatable {
         self.id = id
         self.url = url
         self.filename = filename
+        self.hasCustomFilename = hasCustomFilename
         self.kind = kind
         self.status = status
         self.totalBytes = totalBytes

@@ -19,7 +19,7 @@ final class HLSDownloader {
 
     init() {
         let config = URLSessionConfiguration.default
-        config.httpMaximumConnectionsPerHost = 12
+        config.httpMaximumConnectionsPerHost = 32
         config.timeoutIntervalForRequest = 30
         config.waitsForConnectivity = true
         self.session = URLSession(configuration: config)
@@ -127,7 +127,6 @@ final class HLSDownloader {
         let totalCount = playlist.segments.count
         let state = HLSCoordinator(total: totalCount)
 
-        // Download init segment if present (fMP4)
         let initFileURL = tempDirectory.appendingPathComponent("init.mp4")
         if let initURL = playlist.initSegmentURL, !FileManager.default.fileExists(atPath: initFileURL.path) {
             let data = try await fetchData(url: initURL, referer: item.referer, userAgent: item.userAgent)
@@ -135,13 +134,13 @@ final class HLSDownloader {
         }
 
         let keyCache = KeyCache()
-        let maxWorkers = min(max(2, item.threadCount), 10)
+        let maxWorkers = min(max(2, item.threadCount), 32)
 
         let speedTask = Task {
             var lastBytes: Int64 = 0
             var lastTime = Date()
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 450_000_000)
+                try? await Task.sleep(nanoseconds: 400_000_000)
                 let now = Date()
                 let (done, bytes) = await state.snapshot()
                 let dt = now.timeIntervalSince(lastTime)
@@ -239,8 +238,8 @@ final class HLSDownloader {
                 throw CancellationError()
             } catch {
                 attempt += 1
-                if attempt > 3 { throw error }
-                try await Task.sleep(nanoseconds: UInt64(attempt) * 800_000_000)
+                if attempt > 4 { throw error }
+                try await Task.sleep(nanoseconds: UInt64(attempt) * 700_000_000)
             }
         }
     }

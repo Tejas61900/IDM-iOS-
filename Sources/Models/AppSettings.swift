@@ -5,12 +5,13 @@ import SwiftUI
 final class AppSettings: ObservableObject {
     static let shared = AppSettings()
 
-    @AppStorage("defaultThreadCount") var defaultThreadCount: Int = 8
+    // V2 key ensures upgrades from v1.0.0 immediately default to 32 threads for 5G
+    @AppStorage("defaultThreadCountV2") var defaultThreadCount: Int = 32
     @AppStorage("maxConcurrentDownloads") var maxConcurrentDownloads: Int = 3
     @AppStorage("keepScreenAwake") var keepScreenAwake: Bool = true
     @AppStorage("adBlockerEnabled") var adBlockerEnabled: Bool = true
     @AppStorage("desktopModeEnabled") var desktopModeEnabled: Bool = false
-    @AppStorage("autoRetryCount") var autoRetryCount: Int = 3
+    @AppStorage("autoRetryCount") var autoRetryCount: Int = 4
     @AppStorage("homepageURL") var homepageURL: String = "https://www.google.com"
 
     private init() {}

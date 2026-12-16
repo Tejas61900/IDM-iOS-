@@ -151,20 +151,20 @@ struct DownloadRowView: View {
                 ProgressView(value: item.progress)
                     .tint(item.status == .failed ? .red : .cyan)
 
-                // Per-thread segmented mini bars (1DM signature look)
+                // Per-thread segmented mini bars (crisp layout for up to 32 threads)
                 if item.kind == .http && item.chunks.count > 1 && item.status == .downloading {
-                    HStack(spacing: 2) {
+                    HStack(spacing: item.chunks.count > 16 ? 1 : 2) {
                         ForEach(item.chunks) { chunk in
                             GeometryReader { geo in
                                 ZStack(alignment: .leading) {
-                                    RoundedRectangle(cornerRadius: 2)
+                                    RoundedRectangle(cornerRadius: 1.5)
                                         .fill(Color.secondary.opacity(0.2))
-                                    RoundedRectangle(cornerRadius: 2)
+                                    RoundedRectangle(cornerRadius: 1.5)
                                         .fill(chunk.isCompleted ? Color.green : Color.cyan)
                                         .frame(width: geo.size.width * chunk.fraction)
                                 }
                             }
-                            .frame(height: 4)
+                            .frame(height: 5)
                         }
                     }
                 }

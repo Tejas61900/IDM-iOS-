@@ -10,6 +10,8 @@ struct AddDownloadSheet: View {
     @State private var referer: String = ""
     @State private var showError: Bool = false
 
+    private let presets = [8, 16, 24, 32]
+
     var body: some View {
         NavigationStack {
             Form {
@@ -29,11 +31,26 @@ struct AddDownloadSheet: View {
                 }
 
                 Section("Options") {
-                    TextField("Filename (optional)", text: $customFilename)
+                    TextField("Filename (auto-detected if blank)", text: $customFilename)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
-                    Stepper("Threads: \(threadCount)", value: $threadCount, in: 1...16)
+                    Stepper("Threads: \(threadCount)", value: $threadCount, in: 1...32)
+
+                    HStack(spacing: 8) {
+                        ForEach(presets, id: \.self) { count in
+                            Button("\(count)T") {
+                                threadCount = count
+                            }
+                            .font(.caption.bold())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(threadCount == count ? Color.cyan : Color.secondary.opacity(0.2))
+                            .foregroundStyle(threadCount == count ? .black : .primary)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .buttonStyle(.plain)
+                        }
+                    }
 
                     TextField("Referer URL (optional)", text: $referer)
                         .textInputAutocapitalization(.never)
@@ -80,6 +97,7 @@ struct AddDownloadSheet: View {
         DownloadManager.shared.enqueue(
             url: url,
             filename: name.isEmpty ? nil : name,
+            hasCustomFilename: !name.isEmpty,
             threadCount: threadCount,
             referer: ref.isEmpty ? nil : ref
         )

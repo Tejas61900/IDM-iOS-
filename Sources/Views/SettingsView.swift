@@ -4,11 +4,29 @@ struct SettingsView: View {
     @ObservedObject var settings = AppSettings.shared
     var onBrowserSettingsChanged: () -> Void
 
+    private let threadPresets = [8, 16, 24, 32]
+
     var body: some View {
         NavigationStack {
             Form {
-                Section("Download Engine") {
-                    Stepper("Default Threads: \(settings.defaultThreadCount)", value: $settings.defaultThreadCount, in: 1...16)
+                Section("Download Engine (5G Optimized)") {
+                    Stepper("Default Threads: \(settings.defaultThreadCount)", value: $settings.defaultThreadCount, in: 1...32)
+
+                    HStack(spacing: 8) {
+                        ForEach(threadPresets, id: \.self) { count in
+                            Button("\(count)T") {
+                                settings.defaultThreadCount = count
+                            }
+                            .font(.caption.bold())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(settings.defaultThreadCount == count ? Color.cyan : Color.secondary.opacity(0.2))
+                            .foregroundStyle(settings.defaultThreadCount == count ? .black : .primary)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .buttonStyle(.plain)
+                        }
+                    }
+
                     Stepper("Max Concurrent Downloads: \(settings.maxConcurrentDownloads)", value: $settings.maxConcurrentDownloads, in: 1...5)
                     Stepper("Auto-Retry Attempts: \(settings.autoRetryCount)", value: $settings.autoRetryCount, in: 0...10)
                     Toggle("Keep Screen Awake During Downloads", isOn: $settings.keepScreenAwake)
@@ -33,7 +51,7 @@ struct SettingsView: View {
                     HStack {
                         Text("App")
                         Spacer()
-                        Text("IDM iOS v1.0.0")
+                        Text("IDM iOS v1.1.0")
                             .foregroundStyle(.secondary)
                     }
                     HStack {

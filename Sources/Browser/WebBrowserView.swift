@@ -66,6 +66,7 @@ struct WebBrowserView: View {
                         downloadManager.enqueue(
                             url: prompt.url,
                             filename: prompt.suggestedFilename,
+                            hasCustomFilename: false,
                             threadCount: settings.defaultThreadCount,
                             referer: prompt.referer
                         )
@@ -201,7 +202,8 @@ struct WebBrowserView: View {
                                 Button {
                                     downloadManager.enqueue(
                                         url: media.url,
-                                        filename: media.url.lastPathComponent,
+                                        filename: media.title,
+                                        hasCustomFilename: media.isHLS,
                                         threadCount: settings.defaultThreadCount,
                                         referer: media.pageURL?.absoluteString
                                     )

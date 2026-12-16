@@ -42,20 +42,24 @@ final class DownloadManager: ObservableObject {
     func enqueue(
         url: URL,
         filename: String? = nil,
+        hasCustomFilename: Bool = false,
         threadCount: Int? = nil,
         referer: String? = nil,
         userAgent: String? = nil
     ) {
         let isHLS = url.pathExtension.lowercased() == "m3u8" || url.absoluteString.lowercased().contains(".m3u8")
-        let cleanName = sanitizeFilename(filename ?? inferFilename(from: url, isHLS: isHLS))
+        let provided = filename?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isExplicitCustom = hasCustomFilename && !(provided ?? "").isEmpty
+        let cleanName = sanitizeFilename((provided?.isEmpty == false ? provided! : inferFilename(from: url, isHLS: isHLS)))
         let threads = threadCount ?? AppSettings.shared.defaultThreadCount
 
         let item = DownloadItem(
             url: url,
             filename: cleanName,
+            hasCustomFilename: isExplicitCustom,
             kind: isHLS ? .hls : .http,
             status: .queued,
-            threadCount: min(max(1, threads), 16),
+            threadCount: min(max(1, threads), 32),
             referer: referer,
             userAgent: userAgent
         )
@@ -200,12 +204,15 @@ final class DownloadManager: ObservableObject {
                     tempDirectory: tempDir,
                     destinationDirectory: destDir,
                     maxRetries: maxRetries,
-                    onChunksInitialized: { [weak self] chunks, totalBytes, supportsRange in
+                    onChunksInitialized: { [weak self] chunks, totalBytes, supportsRange, discoveredFilename in
                         await MainActor.run {
                             guard let self, let idx = self.items.firstIndex(where: { $0.id == id }) else { return }
                             self.items[idx].chunks = chunks
                             self.items[idx].totalBytes = totalBytes
                             self.items[idx].supportsRange = supportsRange
+                            if let discovered = discoveredFilename, !discovered.isEmpty, !self.items[idx].hasCustomFilename {
+                                self.items[idx].filename = discovered
+                            }
                             self.items[idx].status = .downloading
                             self.saveItems()
                         }
@@ -253,9 +260,9 @@ final class DownloadManager: ObservableObject {
     }
 
     private func inferFilename(from url: URL, isHLS: Bool) -> String {
-        let last = url.lastPathComponent
-        if !last.isEmpty && last != "/" {
-            return last
+        let raw = url.lastPathComponent.removingPercentEncoding ?? url.lastPathComponent
+        if !raw.isEmpty && raw != "/" {
+            return raw
         }
         return isHLS ? "stream_\(Int(Date().timeIntervalSince1970)).ts" : "download_\(Int(Date().timeIntervalSince1970)).bin"
     }
@@ -280,7 +287,6 @@ final class DownloadManager: ObservableObject {
               var decoded = try? JSONDecoder().decode([DownloadItem].self, from: data) else {
             return
         }
-        // Reset any previously running downloads to paused on relaunch
         for idx in decoded.indices {
             if decoded[idx].status == .downloading || decoded[idx].status == .probing || decoded[idx].status == .merging || decoded[idx].status == .queued {
                 decoded[idx].status = .paused
