@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-ipa:
     runs-on: macos-latest
@@ -39,18 +42,30 @@ jobs:
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGNING_IDENTITY=""
 
-      - name: Package .ipa
+      - name: Package and verify .ipa
         run: |
           mkdir -p Payload dist
           cp -R build/Build/Products/Release-iphoneos/IDMiOS.app Payload/
           zip -r -q dist/IDM-iOS.ipa Payload
+          unzip -t dist/IDM-iOS.ipa
           ls -lh dist/IDM-iOS.ipa
+
+      - name: Publish direct .ipa to GitHub Releases (latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete latest -y || true
+          git push --delete origin latest || true
+          gh release create latest dist/IDM-iOS.ipa \
+            --title "IDM iOS Latest Build" \
+            --notes "Direct unsigned .ipa download (no ZIP wrapper needed on iOS). Built from commit ${{ github.sha }}."
 
       - name: Upload IDM-iOS.ipa artifact
         uses: actions/upload-artifact@v4
         with:
           name: IDM-iOS-ipa
           path: dist/IDM-iOS.ipa
+          compression-level: 0
           retention-days: 30
