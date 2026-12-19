@@ -336,4 +336,91 @@ final class IDMiOSTests: XCTestCase {
         XCTAssertEqual(comps.hour, 2)
         XCTAssertEqual(comps.minute, 0)
     }
+
+    func testBencodeRoundTripAndRawInfoSlice() throws {
+        let infoDict: BencodeValue = .dictionary([
+            "length": .integer(4096),
+            "name": .bytes(Data("ubuntu.iso".utf8)),
+            "piece length": .integer(16384),
+            "pieces": .bytes(Data(repeating: 0xAA, count: 20))
+        ])
+        let root: BencodeValue = .dictionary([
+            "announce": .bytes(Data("https://tracker.example.com/announce".utf8)),
+            "info": infoDict
+        ])
+        let encoded = Bencode.encode(root)
+        let decoded = try Bencode.decode(encoded)
+        XCTAssertEqual(decoded.value, root)
+        XCTAssertEqual(decoded.rawInfoBytes, Bencode.encode(infoDict))
+    }
+
+    func testMagnetURIHexAndBase32Parsing() throws {
+        let hexURI = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu+24.04+LTS&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"
+        let parsedHex = try MagnetLink.parse(hexURI)
+        XCTAssertEqual(parsedHex.infoHashHex, "0123456789abcdef0123456789abcdef01234567")
+        XCTAssertEqual(parsedHex.displayName, "Ubuntu 24.04 LTS")
+        XCTAssertEqual(parsedHex.trackers.count, 1)
+
+        // Base32 of 20 zero bytes is 32 'A' characters
+        let base32URI = "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&dn=ZeroTest"
+        let parsedB32 = try MagnetLink.parse(base32URI)
+        XCTAssertEqual(parsedB32.infoHash, Data(repeating: 0, count: 20))
+        XCTAssertEqual(parsedB32.displayName, "ZeroTest")
+    }
+
+    func testTorrentMetadataMultiFileAndPieceSpans() throws {
+        let info: BencodeValue = .dictionary([
+            "name": .bytes(Data("Pack".utf8)),
+            "piece length": .integer(1000),
+            "pieces": .bytes(Data(repeating: 0x11, count: 60)), // 3 pieces
+            "files": .list([
+                .dictionary(["length": .integer(1500), "path": .list([.bytes(Data("a.bin".utf8))])]),
+                .dictionary(["length": .integer(1000), "path": .list([.bytes(Data("sub".utf8)), .bytes(Data("b.bin".utf8))])])
+            ])
+        ])
+        let root: BencodeValue = .dictionary([
+            "announce": .bytes(Data("udp://tracker.opentrackr.org:1337/announce".utf8)),
+            "info": info
+        ])
+        let meta = try TorrentMetadata.parse(torrentData: Bencode.encode(root))
+        XCTAssertTrue(meta.isMultiFile)
+        XCTAssertEqual(meta.totalLength, 2500)
+        XCTAssertEqual(meta.pieceCount, 3)
+        XCTAssertEqual(meta.pieceSize(at: 2), 500)
+
+        // Piece 1 spans bytes 1000..1999: last 500 bytes of a.bin + first 500 bytes of b.bin
+        let spans = meta.fileSpans(forPiece: 1)
+        XCTAssertEqual(spans.count, 2)
+        XCTAssertEqual(spans[0].relativePath, "Pack/a.bin")
+        XCTAssertEqual(spans[0].fileOffset, 1000)
+        XCTAssertEqual(spans[0].length, 500)
+        XCTAssertEqual(spans[1].relativePath, "Pack/sub/b.bin")
+        XCTAssertEqual(spans[1].fileOffset, 0)
+        XCTAssertEqual(spans[1].pieceOffset, 500)
+        XCTAssertEqual(spans[1].length, 500)
+
+        // Selecting only file 1 (b.bin, bytes 1500..2499) requires pieces 1 and 2, skipping piece 0
+        XCTAssertEqual(meta.requiredPieceIndices(selectedFileIDs: [1]), Set([1, 2]))
+    }
+
+    func testCompactIPv4AndIPv6PeerParsing() {
+        let v4 = Data([192, 168, 1, 10, 0x1A, 0xE1]) // 192.168.1.10:6881
+        let parsed4 = TrackerClient.parseCompactIPv4Peers(v4)
+        XCTAssertEqual(parsed4, [PeerEndpoint(host: "192.168.1.10", port: 6881)])
+
+        var v6 = Data(repeating: 0, count: 18)
+        v6[0] = 0x20; v6[1] = 0x01; v6[15] = 0x01 // 2001:0:0:0:0:0:0:1
+        v6[16] = 0x1A; v6[17] = 0xE1 // port 6881
+        let parsed6 = TrackerClient.parseCompactIPv6Peers(v6)
+        XCTAssertEqual(parsed6, [PeerEndpoint(host: "2001:0:0:0:0:0:0:1", port: 6881)])
+    }
+
+    func testSequentialPieceCoordinatorOrder() async {
+        let coord = TorrentPieceCoordinator(requiredPieces: Set([2, 4, 5, 7]), sequential: true)
+        let peerHas = Set([4, 5, 7])
+        let first = await coord.claimNextPiece(availableFromPeer: peerHas)
+        let second = await coord.claimNextPiece(availableFromPeer: peerHas)
+        XCTAssertEqual(first, 4)
+        XCTAssertEqual(second, 5)
+    }
 }

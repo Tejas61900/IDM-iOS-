@@ -25,10 +25,30 @@ struct IDMiOSApp: App {
 
     @MainActor
     private func handleIncomingURL(_ incomingURL: URL) {
-        guard incomingURL.scheme?.lowercased() == "idmios" else { return }
+        let scheme = incomingURL.scheme?.lowercased() ?? ""
+
+        if scheme == "magnet" {
+            _ = try? TorrentManager.shared.addMagnet(incomingURL.absoluteString)
+            return
+        }
+
+        if incomingURL.isFileURL && incomingURL.pathExtension.lowercased() == "torrent" {
+            _ = try? TorrentManager.shared.addTorrentFile(url: incomingURL)
+            return
+        }
+
+        guard scheme == "idmios" else { return }
         guard let components = URLComponents(url: incomingURL, resolvingAgainstBaseURL: false),
-              let rawTarget = components.queryItems?.first(where: { $0.name == "url" })?.value,
-              let targetURL = URL(string: rawTarget),
+              let rawTarget = components.queryItems?.first(where: { $0.name == "url" })?.value else {
+            return
+        }
+
+        if rawTarget.lowercased().hasPrefix("magnet:?") {
+            _ = try? TorrentManager.shared.addMagnet(rawTarget)
+            return
+        }
+
+        guard let targetURL = URL(string: rawTarget),
               let targetScheme = targetURL.scheme?.lowercased(),
               targetScheme == "http" || targetScheme == "https" else {
             return

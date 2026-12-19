@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/Tejas61900/IDM-iOS-/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.4.0-06B6D4?style=for-the-badge&logo=apple&logoColor=white" alt="Latest Release v1.4.0" />
+    <img src="https://img.shields.io/badge/Release-v2.0.0-06B6D4?style=for-the-badge&logo=apple&logoColor=white" alt="Latest Release v2.0.0" />
   </a>
   <a href="https://github.com/Tejas61900/IDM-iOS-/actions/workflows/build-ipa.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/Tejas61900/IDM-iOS-/build-ipa.yml?branch=main&style=for-the-badge&label=CI%20Build" alt="CI Build Status" />
@@ -20,7 +20,7 @@
 </h3>
 
 <p align="center">
-  <a href="https://github.com/Tejas61900/IDM-iOS-/releases/download/latest/IDM-iOS.ipa"><strong>⬇ Download Latest IPA (v1.4.0)</strong></a>
+  <a href="https://github.com/Tejas61900/IDM-iOS-/releases/download/latest/IDM-iOS.ipa"><strong>⬇ Download Latest IPA (v2.0.0)</strong></a>
   &nbsp;&bull;&nbsp;
   <a href="https://github.com/Tejas61900/IDM-iOS-/releases/download/latest/source.json"><strong>📦 SideStore / AltStore Source Feed</strong></a>
   &nbsp;&bull;&nbsp;
@@ -47,6 +47,7 @@
 
 | Category | Capabilities |
 | :--- | :--- |
+| **🧲 Native BitTorrent & Magnet (v2.0)** | Pure-Swift BitTorrent engine (`BEP 3/7/9/10/15/23`) with `magnet:?` & `.torrent` ingestion, HTTP/HTTPS + UDP trackers, IPv4 & IPv6 compact peers, **File Selector**, **Sequential Download**, SHA-1 piece verification, `RLIMIT_NOFILE` raise, and POSIX streaming I/O (zero mmap Jetsam kills). |
 | **⚡ 32-Thread 5G Engine** | Splits HTTP Range downloads into **8T / 16T / 24T / 32T** parallel streams with real-time per-thread progress bars, live speed, and ETA. |
 | **🧲 Dynamic Chunk Stealing** | Automatically bisects slow tail chunks (`≥ 2 MB`) when fast threads finish so 5G downloads never stall at 99%. |
 | **🧩 Atomic Resumable Merge** | Merges multi-GB files in-place using **~1× disk space** (instead of 2×) inside a hidden temp file—resumable if interrupted, never leaves half-written corrupt files in **Files**. |
@@ -92,9 +93,9 @@ Create a 2-action Apple Shortcut named **Send to IDM iOS** (enable *Show in Shar
 
 ## 🗺️ Roadmap
 
-- **v1.4.0 (Current):** Split HLS Audio+Video (`#EXT-X-MEDIA`) + lossless fMP4 `.mp4` muxing, streaming ZIP / ZIP64 archive extractor (~1 MB RAM, Zip Slip & CRC-32 verified), and overnight `BGProcessingTask` queue scheduler (still **1 App ID**, **0 extensions**, **~1.2 MB IPA**).
+- **v2.0.0 (Current):** Native Pure-Swift BitTorrent & Magnet engine (`BEP 3/7/9/10/15/23`), `magnet:` URL scheme & `.torrent` document import, HTTP/HTTPS + UDP trackers, IPv4/IPv6 peers, File Selector, Sequential Download, POSIX streaming disk I/O (still **1 App ID**, **0 extensions**, **< 2 MB IPA**).
+- **v1.4.0:** Split HLS Audio+Video (`#EXT-X-MEDIA`) + lossless fMP4 `.mp4` muxing, streaming ZIP / ZIP64 archive extractor (~1 MB RAM, Zip Slip & CRC-32 verified), and overnight `BGProcessingTask` queue scheduler.
 - **v1.3.0:** Dynamic Chunk Stealing, Refresh Expired Signed URLs, Token-Bucket Speed Limiter, Streaming SHA-256/MD5 Verifier, Smart Category Folders, Batch URL Queue, Wi-Fi/Battery Gates, `idmios://` URL Scheme, External Player Handoff.
-- **v2.0:** Native BitTorrent & Magnet engine (`libtorrent` v2.x arm64 XCFramework with `posix_disk_io`, IPv6 dual-stack, uTP & DHT).
 
 ---
 
