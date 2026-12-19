@@ -114,7 +114,7 @@ struct AddDownloadSheet: View {
                             Spacer()
                             Text("\(parsedBatchURLs.count) valid URL\(parsedBatchURLs.count == 1 ? "" : "s")")
                                 .font(.caption.bold())
-                                .foregroundStyle(parsedBatchURLs.isEmpty ? .secondary : .cyan)
+                                .foregroundStyle(parsedBatchURLs.isEmpty ? Color.secondary : Color.cyan)
                         }
                     }
                 }
