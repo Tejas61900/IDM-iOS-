@@ -35,6 +35,7 @@ struct ChunkProgress: Identifiable, Codable, Equatable {
 struct DownloadItem: Identifiable, Codable, Equatable {
     let id: UUID
     var url: URL
+    var resolvedURL: URL?
     var filename: String
     var hasCustomFilename: Bool
     var kind: DownloadKind
@@ -42,6 +43,7 @@ struct DownloadItem: Identifiable, Codable, Equatable {
     var totalBytes: Int64
     var downloadedBytes: Int64
     var speedBytesPerSec: Double
+    var mergeProgress: Double?
     var threadCount: Int
     var supportsRange: Bool
     var chunks: [ChunkProgress]
@@ -57,6 +59,7 @@ struct DownloadItem: Identifiable, Codable, Equatable {
     init(
         id: UUID = UUID(),
         url: URL,
+        resolvedURL: URL? = nil,
         filename: String,
         hasCustomFilename: Bool = false,
         kind: DownloadKind = .http,
@@ -64,6 +67,7 @@ struct DownloadItem: Identifiable, Codable, Equatable {
         totalBytes: Int64 = -1,
         downloadedBytes: Int64 = 0,
         speedBytesPerSec: Double = 0,
+        mergeProgress: Double? = nil,
         threadCount: Int = 32,
         supportsRange: Bool = false,
         chunks: [ChunkProgress] = [],
@@ -78,6 +82,7 @@ struct DownloadItem: Identifiable, Codable, Equatable {
     ) {
         self.id = id
         self.url = url
+        self.resolvedURL = resolvedURL
         self.filename = filename
         self.hasCustomFilename = hasCustomFilename
         self.kind = kind
@@ -85,6 +90,7 @@ struct DownloadItem: Identifiable, Codable, Equatable {
         self.totalBytes = totalBytes
         self.downloadedBytes = downloadedBytes
         self.speedBytesPerSec = speedBytesPerSec
+        self.mergeProgress = mergeProgress
         self.threadCount = threadCount
         self.supportsRange = supportsRange
         self.chunks = chunks
@@ -100,6 +106,9 @@ struct DownloadItem: Identifiable, Codable, Equatable {
 
     var progress: Double {
         if status == .completed { return 1.0 }
+        if status == .merging {
+            return min(1.0, max(0.0, mergeProgress ?? 0.0))
+        }
         if kind == .hls && hlsTotalSegments > 0 {
             return min(1.0, Double(hlsCompletedSegments) / Double(hlsTotalSegments))
         }

@@ -83,4 +83,87 @@ final class IDMiOSTests: XCTestCase {
         XCTAssertEqual(variants.first?.resolution, "1920x1080")
         XCTAssertEqual(variants.first?.url.absoluteString, "https://cdn.example.com/video/high/index.m3u8")
     }
+
+    func testAtomicResumableMergeAndCleanup() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("idm_merge_test_\(UUID().uuidString)", isDirectory: true)
+        let tempDir = root.appendingPathComponent("temp", isDirectory: true)
+        let destDir = root.appendingPathComponent("dest", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let part0 = Data(repeating: 0x41, count: 1024)
+        let part1 = Data(repeating: 0x42, count: 1024)
+        let part2 = Data(repeating: 0x43, count: 512)
+        try part0.write(to: tempDir.appendingPathComponent("chunk_0.part"))
+        try part1.write(to: tempDir.appendingPathComponent("chunk_1.part"))
+        try part2.write(to: tempDir.appendingPathComponent("chunk_2.part"))
+
+        let chunks = [
+            ChunkProgress(id: 0, startByte: 0, endByte: 1023, downloadedBytes: 1024, isCompleted: true),
+            ChunkProgress(id: 1, startByte: 1024, endByte: 2047, downloadedBytes: 1024, isCompleted: true),
+            ChunkProgress(id: 2, startByte: 2048, endByte: 2559, downloadedBytes: 512, isCompleted: true)
+        ]
+
+        let downloader = MultiThreadDownloader()
+        let outputURL = try await downloader.finalizeMerge(
+            chunks: chunks,
+            totalBytes: 2560,
+            preferredFilename: "movie.mkv",
+            tempDirectory: tempDir,
+            destinationDirectory: destDir,
+            onMerging: { _ in }
+        )
+
+        XCTAssertEqual(outputURL.lastPathComponent, "movie.mkv")
+        let mergedData = try Data(contentsOf: outputURL)
+        XCTAssertEqual(mergedData, part0 + part1 + part2)
+        XCTAssertFalse(fm.fileExists(atPath: tempDir.path))
+    }
+
+    func testResumingInterruptedMergeDoesNotDuplicateBytes() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("idm_resume_merge_\(UUID().uuidString)", isDirectory: true)
+        let tempDir = root.appendingPathComponent("temp", isDirectory: true)
+        let destDir = root.appendingPathComponent("dest", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let part0 = Data(repeating: 0x11, count: 1000)
+        let part1 = Data(repeating: 0x22, count: 1000)
+        let part2 = Data(repeating: 0x33, count: 1000)
+
+        // Simulate crash partway through writing chunk 1 (with extra trailing garbage bytes in .merging.tmp)
+        let partialMerged = part0 + Data(repeating: 0xFF, count: 400)
+        try partialMerged.write(to: tempDir.appendingPathComponent(".merging.tmp"))
+        try Data("1".utf8).write(to: tempDir.appendingPathComponent(".merge_next_index"))
+        try part1.write(to: tempDir.appendingPathComponent("chunk_1.part"))
+        try part2.write(to: tempDir.appendingPathComponent("chunk_2.part"))
+
+        let chunks = [
+            ChunkProgress(id: 0, startByte: 0, endByte: 999, downloadedBytes: 1000, isCompleted: true),
+            ChunkProgress(id: 1, startByte: 1000, endByte: 1999, downloadedBytes: 1000, isCompleted: true),
+            ChunkProgress(id: 2, startByte: 2000, endByte: 2999, downloadedBytes: 1000, isCompleted: true)
+        ]
+
+        let downloader = MultiThreadDownloader()
+        XCTAssertTrue(downloader.hasPendingMerge(in: tempDir))
+        XCTAssertEqual(downloader.downloadedBytesOnDisk(for: chunks, in: tempDir), 3000)
+
+        let outputURL = try await downloader.finalizeMerge(
+            chunks: chunks,
+            totalBytes: 3000,
+            preferredFilename: "resumed.mkv",
+            tempDirectory: tempDir,
+            destinationDirectory: destDir,
+            onMerging: { _ in }
+        )
+
+        let mergedData = try Data(contentsOf: outputURL)
+        XCTAssertEqual(mergedData, part0 + part1 + part2)
+        let destFiles = try fm.contentsOfDirectory(at: destDir, includingPropertiesForKeys: nil)
+        XCTAssertEqual(destFiles.count, 1)
+    }
 }

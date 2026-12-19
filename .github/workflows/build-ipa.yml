@@ -56,10 +56,12 @@ jobs:
           import json, os, datetime, plistlib
           with open("build/Build/Products/Release-iphoneos/IDMiOS.app/Info.plist", "rb") as f:
               plist = plistlib.load(f)
-          version = plist.get("CFBundleShortVersionString", "1.2.0")
+          version = plist.get("CFBundleShortVersionString", "1.2.1")
           size = os.path.getsize("dist/IDM-iOS.ipa")
           today = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
           repo = os.environ["GITHUB_REPOSITORY"]
+          with open(os.environ["GITHUB_ENV"], "a") as envf:
+              envf.write(f"APP_VERSION={version}\n")
           source = {
               "name": "IDM iOS Official Feed",
               "identifier": "com.idmios.source",
@@ -79,7 +81,7 @@ jobs:
                               "date": today,
                               "size": size,
                               "downloadURL": f"https://github.com/{repo}/releases/download/latest/IDM-iOS.ipa",
-                              "localizedDescription": f"IDM iOS v{version}: 32-thread 5G engine, cookie forwarding, background keep-alive, HLS quality picker, multi-tab browser & bookmarks, clipboard auto-detect."
+                              "localizedDescription": f"IDM iOS v{version}: Fixed stuck Probing status on resume, atomic resumable low-space chunk merging (prevents duplicate/partial files), Application Support chunk storage, and strict chunk byte verification."
                           }
                       ]
                   }
@@ -96,7 +98,7 @@ jobs:
           gh release delete latest -y || true
           git push --delete origin latest || true
           gh release create latest dist/IDM-iOS.ipa dist/source.json \
-            --title "IDM iOS Latest Build (v1.2.0)" \
+            --title "IDM iOS Latest Build (v${APP_VERSION})" \
             --notes "Direct unsigned .ipa download + SideStore/AltStore source.json feed. Built from commit ${{ github.sha }}."
 
       - name: Upload IDM-iOS.ipa artifact

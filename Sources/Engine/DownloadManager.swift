@@ -11,6 +11,7 @@ final class DownloadManager: ObservableObject {
     private let multiDownloader = MultiThreadDownloader()
     private let hlsDownloader = HLSDownloader()
     private var activeTasks: [UUID: Task<Void, Never>] = [:]
+    private var lastProgressSaveAt: [UUID: Date] = [:]
 
     private let fileManager = FileManager.default
 
@@ -22,10 +23,18 @@ final class DownloadManager: ObservableObject {
     }
 
     private var tempRootDirectory: URL {
-        let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        let dir = caches.appendingPathComponent("IDMChunks", isDirectory: true)
+        let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        var dir = appSupport.appendingPathComponent("IDMChunks", isDirectory: true)
         try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? dir.setResourceValues(values)
         return dir
+    }
+
+    private var legacyCachesTempRootDirectory: URL {
+        let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        return caches.appendingPathComponent("IDMChunks", isDirectory: true)
     }
 
     private var metadataURL: URL {
@@ -78,6 +87,7 @@ final class DownloadManager: ObservableObject {
     func pause(_ id: UUID) {
         activeTasks[id]?.cancel()
         activeTasks[id] = nil
+        lastProgressSaveAt[id] = nil
         if let idx = items.firstIndex(where: { $0.id == id }) {
             items[idx].status = .paused
             items[idx].speedBytesPerSec = 0
@@ -89,6 +99,7 @@ final class DownloadManager: ObservableObject {
 
     func resume(_ id: UUID) {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        guard items[idx].status != .completed else { return }
         items[idx].status = .queued
         items[idx].errorMessage = nil
         saveItems()
@@ -102,6 +113,7 @@ final class DownloadManager: ObservableObject {
     func delete(_ id: UUID, deleteLocalFile: Bool = true) {
         activeTasks[id]?.cancel()
         activeTasks[id] = nil
+        lastProgressSaveAt[id] = nil
 
         if let idx = items.firstIndex(where: { $0.id == id }) {
             let item = items[idx]
@@ -110,6 +122,8 @@ final class DownloadManager: ObservableObject {
             }
             let tempDir = tempRootDirectory.appendingPathComponent(item.id.uuidString, isDirectory: true)
             try? fileManager.removeItem(at: tempDir)
+            let legacyDir = legacyCachesTempRootDirectory.appendingPathComponent(item.id.uuidString, isDirectory: true)
+            try? fileManager.removeItem(at: legacyDir)
             items.remove(at: idx)
             saveItems()
         }
@@ -118,9 +132,10 @@ final class DownloadManager: ObservableObject {
     }
 
     func pauseAll() {
-        for item in items where item.status == .downloading || item.status == .probing || item.status == .queued {
+        for item in items where item.status == .downloading || item.status == .probing || item.status == .merging || item.status == .queued {
             activeTasks[item.id]?.cancel()
             activeTasks[item.id] = nil
+            lastProgressSaveAt[item.id] = nil
             if let idx = items.firstIndex(where: { $0.id == item.id }) {
                 items[idx].status = .paused
                 items[idx].speedBytesPerSec = 0
@@ -144,6 +159,15 @@ final class DownloadManager: ObservableObject {
             return []
         }
         return urls.sorted { $0.lastPathComponent.lowercased() < $1.lastPathComponent.lowercased() }
+    }
+
+    private func tempDirectory(for id: UUID) -> URL {
+        let primary = tempRootDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
+        let legacy = legacyCachesTempRootDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
+        if !fileManager.fileExists(atPath: primary.path) && fileManager.fileExists(atPath: legacy.path) {
+            try? fileManager.moveItem(at: legacy, to: primary)
+        }
+        return primary
     }
 
     private func processQueue() {
@@ -176,12 +200,23 @@ final class DownloadManager: ObservableObject {
 
     private func runDownload(id: UUID) async {
         guard let startIdx = items.firstIndex(where: { $0.id == id }) else { return }
-        items[startIdx].status = .probing
+        guard items[startIdx].status != .completed else {
+            activeTasks[id] = nil
+            updateRuntimeAssertions()
+            processQueue()
+            return
+        }
+
+        let tempDir = tempDirectory(for: id)
+        if items[startIdx].kind == .http && !items[startIdx].chunks.isEmpty {
+            items[startIdx].status = multiDownloader.hasPendingMerge(in: tempDir) ? .merging : .downloading
+        } else {
+            items[startIdx].status = .probing
+        }
         items[startIdx].errorMessage = nil
         saveItems()
 
         let currentItem = items[startIdx]
-        let tempDir = tempRootDirectory.appendingPathComponent(currentItem.id.uuidString, isDirectory: true)
         let destDir = downloadsDirectory
         let maxRetries = AppSettings.shared.autoRetryCount
 
@@ -194,31 +229,51 @@ final class DownloadManager: ObservableObject {
                 outputURL = try await hlsDownloader.download(
                     item: currentItem,
                     tempDirectory: tempDir,
-                    destinationDirectory: destDir
-                ) { [weak self] done, total, bytes, speed in
-                    await MainActor.run {
-                        guard let self, let idx = self.items.firstIndex(where: { $0.id == id }) else { return }
-                        self.items[idx].hlsCompletedSegments = done
-                        self.items[idx].hlsTotalSegments = total
-                        self.items[idx].downloadedBytes = bytes
-                        self.items[idx].speedBytesPerSec = speed
+                    destinationDirectory: destDir,
+                    onProgress: { [weak self] done, total, bytes, speed in
+                        await MainActor.run {
+                            guard let self, let idx = self.items.firstIndex(where: { $0.id == id }) else { return }
+                            self.items[idx].hlsCompletedSegments = done
+                            self.items[idx].hlsTotalSegments = total
+                            self.items[idx].downloadedBytes = bytes
+                            self.items[idx].speedBytesPerSec = speed
+                            self.saveItemsThrottled(for: id)
+                        }
+                    },
+                    onMerging: { [weak self] mergeFraction in
+                        await MainActor.run {
+                            guard let self, let idx = self.items.firstIndex(where: { $0.id == id }) else { return }
+                            self.items[idx].status = .merging
+                            self.items[idx].speedBytesPerSec = 0
+                            self.items[idx].mergeProgress = mergeFraction
+                        }
                     }
-                }
+                )
             } else {
                 outputURL = try await multiDownloader.download(
                     item: currentItem,
                     tempDirectory: tempDir,
                     destinationDirectory: destDir,
                     maxRetries: maxRetries,
-                    onChunksInitialized: { [weak self] chunks, totalBytes, supportsRange, discoveredFilename in
+                    onChunksInitialized: { [weak self] chunks, totalBytes, supportsRange, discoveredFilename, finalURL in
                         await MainActor.run {
                             guard let self, let idx = self.items.firstIndex(where: { $0.id == id }) else { return }
                             self.items[idx].chunks = chunks
                             self.items[idx].totalBytes = totalBytes
                             self.items[idx].supportsRange = supportsRange
+                            self.items[idx].resolvedURL = finalURL
                             if let discovered = discoveredFilename, !discovered.isEmpty, !self.items[idx].hasCustomFilename {
                                 self.items[idx].filename = discovered
                             }
+                            self.items[idx].status = .downloading
+                            self.saveItems()
+                        }
+                    },
+                    onDownloadStarted: { [weak self] chunks, downloaded in
+                        await MainActor.run {
+                            guard let self, let idx = self.items.firstIndex(where: { $0.id == id }) else { return }
+                            self.items[idx].chunks = chunks
+                            self.items[idx].downloadedBytes = downloaded
                             self.items[idx].status = .downloading
                             self.saveItems()
                         }
@@ -229,6 +284,19 @@ final class DownloadManager: ObservableObject {
                             self.items[idx].chunks = chunks
                             self.items[idx].downloadedBytes = downloaded
                             self.items[idx].speedBytesPerSec = speed
+                            self.saveItemsThrottled(for: id)
+                        }
+                    },
+                    onMerging: { [weak self] mergeFraction in
+                        await MainActor.run {
+                            guard let self, let idx = self.items.firstIndex(where: { $0.id == id }) else { return }
+                            let statusChanged = self.items[idx].status != .merging
+                            self.items[idx].status = .merging
+                            self.items[idx].speedBytesPerSec = 0
+                            self.items[idx].mergeProgress = mergeFraction
+                            if statusChanged {
+                                self.saveItems()
+                            }
                         }
                     }
                 )
@@ -240,6 +308,7 @@ final class DownloadManager: ObservableObject {
                 items[idx].downloadedBytes = finalSize
                 items[idx].totalBytes = max(items[idx].totalBytes, finalSize)
                 items[idx].speedBytesPerSec = 0
+                items[idx].mergeProgress = 1.0
                 items[idx].localFilePath = outputURL.path
                 items[idx].filename = outputURL.lastPathComponent
                 saveItems()
@@ -256,8 +325,18 @@ final class DownloadManager: ObservableObject {
         }
 
         activeTasks[id] = nil
+        lastProgressSaveAt[id] = nil
         updateRuntimeAssertions()
         processQueue()
+    }
+
+    private func saveItemsThrottled(for id: UUID) {
+        let now = Date()
+        if let last = lastProgressSaveAt[id], now.timeIntervalSince(last) < 3.0 {
+            return
+        }
+        lastProgressSaveAt[id] = now
+        saveItems()
     }
 
     private func updateRuntimeAssertions() {
@@ -298,6 +377,13 @@ final class DownloadManager: ObservableObject {
             if decoded[idx].status == .downloading || decoded[idx].status == .probing || decoded[idx].status == .merging || decoded[idx].status == .queued {
                 decoded[idx].status = .paused
                 decoded[idx].speedBytesPerSec = 0
+            }
+            if decoded[idx].status != .completed && decoded[idx].kind == .http && !decoded[idx].chunks.isEmpty {
+                let dir = tempDirectory(for: decoded[idx].id)
+                let onDisk = multiDownloader.downloadedBytesOnDisk(for: decoded[idx].chunks, in: dir)
+                if onDisk > 0 {
+                    decoded[idx].downloadedBytes = onDisk
+                }
             }
         }
         items = decoded

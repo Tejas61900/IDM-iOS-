@@ -219,6 +219,10 @@ struct DownloadRowView: View {
                             Text(Formatters.speed(item.speedBytesPerSec))
                                 .font(.caption.monospacedDigit().bold())
                                 .foregroundStyle(.cyan)
+                        } else if item.status == .merging {
+                            Text("\(Int((item.mergeProgress ?? 0) * 100))%")
+                                .font(.caption.monospacedDigit().bold())
+                                .foregroundStyle(.purple)
                         }
                     }
                 }
@@ -228,7 +232,7 @@ struct DownloadRowView: View {
 
             if item.status != .completed {
                 ProgressView(value: item.progress)
-                    .tint(item.status == .failed ? .red : .cyan)
+                    .tint(item.status == .failed ? .red : (item.status == .merging ? .purple : .cyan))
 
                 if item.kind == .http && item.chunks.count > 1 && item.status == .downloading {
                     HStack(spacing: item.chunks.count > 16 ? 1 : 2) {
@@ -265,6 +269,10 @@ struct DownloadRowView: View {
                     Text("ETA \(Formatters.eta(eta))")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
+                } else if item.status == .merging {
+                    Text("Finalizing file...")
+                        .font(.caption2)
+                        .foregroundStyle(.purple)
                 } else if let err = item.errorMessage, item.status == .failed {
                     Text(err)
                         .font(.caption2)

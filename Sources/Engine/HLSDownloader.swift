@@ -105,10 +105,12 @@ final class HLSDownloader {
         item: DownloadItem,
         tempDirectory: URL,
         destinationDirectory: URL,
-        onProgress: @escaping @Sendable (Int, Int, Int64, Double) async -> Void
+        onProgress: @escaping @Sendable (Int, Int, Int64, Double) async -> Void,
+        onMerging: @escaping @Sendable (Double) async -> Void = { _ in }
     ) async throws -> URL {
-        try FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+        try fm.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
 
         var playlistURL = item.url
         var text = try await fetchText(url: playlistURL, referer: item.referer, userAgent: item.userAgent, cookieHeader: item.cookieHeader)
@@ -128,7 +130,7 @@ final class HLSDownloader {
         let state = HLSCoordinator(total: totalCount)
 
         let initFileURL = tempDirectory.appendingPathComponent("init.mp4")
-        if let initURL = playlist.initSegmentURL, !FileManager.default.fileExists(atPath: initFileURL.path) {
+        if let initURL = playlist.initSegmentURL, !fm.fileExists(atPath: initFileURL.path) {
             let data = try await fetchData(url: initURL, referer: item.referer, userAgent: item.userAgent, cookieHeader: item.cookieHeader)
             try data.write(to: initFileURL)
         }
@@ -159,8 +161,8 @@ final class HLSDownloader {
                 guard let seg = iterator.next() else { return }
                 group.addTask {
                     let segFile = tempDirectory.appendingPathComponent(String(format: "seg_%06d.part", seg.index))
-                    if FileManager.default.fileExists(atPath: segFile.path),
-                       let attrs = try? FileManager.default.attributesOfItem(atPath: segFile.path),
+                    if fm.fileExists(atPath: segFile.path),
+                       let attrs = try? fm.attributesOfItem(atPath: segFile.path),
                        let size = attrs[.size] as? Int64, size > 0 {
                         await state.markDone(bytes: size)
                         return
@@ -194,29 +196,47 @@ final class HLSDownloader {
         let (_, totalBytes) = await state.snapshot()
         await onProgress(totalCount, totalCount, totalBytes, 0)
 
+        // Stage merge in hidden temp file, then move atomically into Downloads
+        await onMerging(0.0)
+        let mergingURL = tempDirectory.appendingPathComponent(".hls_merging.tmp")
+        if fm.fileExists(atPath: mergingURL.path) {
+            try? fm.removeItem(at: mergingURL)
+        }
+        fm.createFile(atPath: mergingURL.path, contents: nil)
+        let outHandle = try FileHandle(forWritingTo: mergingURL)
+        defer { try? outHandle.close() }
+
+        if playlist.initSegmentURL != nil, fm.fileExists(atPath: initFileURL.path) {
+            try autoreleasepool {
+                let initData = try Data(contentsOf: initFileURL)
+                try outHandle.write(contentsOf: initData)
+            }
+        }
+
+        for idx in 0..<totalCount {
+            try Task.checkCancellation()
+            let segFile = tempDirectory.appendingPathComponent(String(format: "seg_%06d.part", idx))
+            if fm.fileExists(atPath: segFile.path) {
+                try autoreleasepool {
+                    let segData = try Data(contentsOf: segFile)
+                    try outHandle.write(contentsOf: segData)
+                }
+            }
+            if idx % 20 == 0 || idx == totalCount - 1 {
+                await onMerging(Double(idx + 1) / Double(totalCount))
+            }
+        }
+
+        try? outHandle.synchronize()
+        try? outHandle.close()
+
         let ext = playlist.isFMP4 ? "mp4" : "ts"
         let baseName = (item.filename as NSString).deletingPathExtension
         let finalName = baseName.isEmpty ? "video.\(ext)" : "\(baseName).\(ext)"
         let outputURL = uniqueFileURL(in: destinationDirectory, preferredName: finalName)
 
-        FileManager.default.createFile(atPath: outputURL.path, contents: nil)
-        let outHandle = try FileHandle(forWritingTo: outputURL)
-        defer { try? outHandle.close() }
-
-        if playlist.initSegmentURL != nil, FileManager.default.fileExists(atPath: initFileURL.path) {
-            let initData = try Data(contentsOf: initFileURL)
-            try outHandle.write(contentsOf: initData)
-        }
-
-        for idx in 0..<totalCount {
-            let segFile = tempDirectory.appendingPathComponent(String(format: "seg_%06d.part", idx))
-            if FileManager.default.fileExists(atPath: segFile.path) {
-                let segData = try Data(contentsOf: segFile)
-                try outHandle.write(contentsOf: segData)
-            }
-        }
-
-        try? FileManager.default.removeItem(at: tempDirectory)
+        try fm.moveItem(at: mergingURL, to: outputURL)
+        try? fm.removeItem(at: tempDirectory)
         return outputURL
     }
 
