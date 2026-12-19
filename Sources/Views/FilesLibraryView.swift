@@ -8,6 +8,7 @@ struct FilesLibraryView: View {
     @State private var previewURL: URL?
     @State private var shareURL: URL?
     @State private var checksumURL: URL?
+    @State private var extractURL: URL?
 
     var body: some View {
         NavigationStack {
@@ -26,6 +27,7 @@ struct FilesLibraryView: View {
                     List {
                         ForEach(files, id: \.self) { url in
                             let category = FileCategory.classify(filename: url.lastPathComponent)
+                            let isZip = url.pathExtension.lowercased() == "zip"
                             HStack(spacing: 12) {
                                 Image(systemName: category.systemImage)
                                     .font(.title2)
@@ -49,6 +51,14 @@ struct FilesLibraryView: View {
                                         previewURL = url
                                     } label: {
                                         Label("Quick Preview", systemImage: "eye")
+                                    }
+
+                                    if isZip {
+                                        Button {
+                                            extractURL = url
+                                        } label: {
+                                            Label("Extract ZIP / ZIP64 Archive", systemImage: "archivebox.fill")
+                                        }
                                     }
 
                                     if category == .videos {
@@ -123,6 +133,14 @@ struct FilesLibraryView: View {
             )) { item in
                 ChecksumSheet(fileURL: item.url)
             }
+            .sheet(item: Binding(
+                get: { extractURL.map { ShareItem(url: $0) } },
+                set: { extractURL = $0?.url }
+            )) { item in
+                ArchiveExtractSheet(archiveURL: item.url) {
+                    reloadFiles()
+                }
+            }
         }
     }
 
@@ -163,6 +181,118 @@ struct FilesLibraryView: View {
     private func fileSizeString(_ url: URL) -> String {
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         return Formatters.bytes(Int64(size))
+    }
+}
+
+struct ArchiveExtractSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let archiveURL: URL
+    var onComplete: () -> Void
+
+    @State private var summary: ArchiveSummary?
+    @State private var deleteAfterExtract = false
+    @State private var isExtracting = false
+    @State private var progress: Double = 0
+    @State private var currentEntry: String = ""
+    @State private var extractedFolder: URL?
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Archive") {
+                    Text(archiveURL.lastPathComponent)
+                        .font(.subheadline.weight(.semibold))
+                    if let summary {
+                        HStack {
+                            Text("Files")
+                            Spacer()
+                            Text("\(summary.entryCount)\(summary.isZip64 ? " (ZIP64)" : "")")
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            Text("Uncompressed Size")
+                            Spacer()
+                            Text(Formatters.bytes(summary.totalUncompressedBytes))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Toggle("Delete archive after verified extraction", isOn: $deleteAfterExtract)
+                        .disabled(isExtracting)
+                }
+
+                Section("Extraction") {
+                    if isExtracting {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: progress)
+                                .tint(.cyan)
+                            Text("Extracting \(Int(progress * 100))% — \(currentEntry)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    } else if let extractedFolder {
+                        Label("Extracted to \(extractedFolder.lastPathComponent)", systemImage: "checkmark.seal.fill")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.green)
+                    } else if let errorMessage {
+                        Text(errorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    } else {
+                        Button {
+                            startExtraction()
+                        } label: {
+                            Label("Extract Now (~1 MB RAM Streaming)", systemImage: "archivebox.fill")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("ZIP / ZIP64 Extractor")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .onAppear {
+                summary = try? ArchiveExtractor.inspect(archiveURL: archiveURL)
+            }
+        }
+    }
+
+    private func startExtraction() {
+        isExtracting = true
+        errorMessage = nil
+        progress = 0
+        currentEntry = ""
+        let destParent = archiveURL.deletingLastPathComponent()
+        let shouldDelete = deleteAfterExtract
+
+        Task {
+            do {
+                let folder = try await ArchiveExtractor.extract(
+                    archiveURL: archiveURL,
+                    to: destParent,
+                    deleteArchiveAfterSuccess: shouldDelete
+                ) { p, entry in
+                    await MainActor.run {
+                        self.progress = p
+                        self.currentEntry = entry
+                    }
+                }
+                await MainActor.run {
+                    self.extractedFolder = folder
+                    self.isExtracting = false
+                    self.onComplete()
+                }
+            } catch {
+                await MainActor.run {
+                    self.errorMessage = error.localizedDescription
+                    self.isExtracting = false
+                }
+            }
+        }
     }
 }
 

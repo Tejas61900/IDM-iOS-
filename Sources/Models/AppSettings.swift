@@ -14,6 +14,8 @@ final class AppSettings: ObservableObject {
     @AppStorage("smartCategoryFolders") var smartCategoryFolders: Bool = true
     @AppStorage("keepScreenAwake") var keepScreenAwake: Bool = true
     @AppStorage("backgroundKeepAlive") var backgroundKeepAlive: Bool = true
+    @AppStorage("overnightSchedulerEnabled") var overnightSchedulerEnabled: Bool = false
+    @AppStorage("overnightStartHour") var overnightStartHour: Int = 2
     @AppStorage("clipboardAutoDetect") var clipboardAutoDetect: Bool = true
     @AppStorage("adBlockerEnabled") var adBlockerEnabled: Bool = true
     @AppStorage("desktopModeEnabled") var desktopModeEnabled: Bool = false

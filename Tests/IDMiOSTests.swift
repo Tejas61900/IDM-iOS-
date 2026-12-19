@@ -219,4 +219,121 @@ final class IDMiOSTests: XCTestCase {
             "https://example.com/b.mp4"
         ])
     }
+
+    func testHLSSplitAudioRenditionMatching() {
+        let hls = HLSDownloader()
+        let m3u8 = """
+        #EXTM3U
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac-hi",NAME="Spanish",LANGUAGE="es",DEFAULT=NO,AUTOSELECT=YES,URI="audio/es.m3u8"
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac-hi",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,URI="audio/en.m3u8"
+        #EXT-X-STREAM-INF:BANDWIDTH=5200000,RESOLUTION=1920x1080,AUDIO="aac-hi"
+        video/1080p.m3u8
+        """
+        let base = URL(string: "https://cdn.example.com/stream/master.m3u8")!
+        let variants = hls.parseMasterPlaylist(m3u8, baseURL: base)
+        XCTAssertEqual(variants.count, 1)
+        XCTAssertEqual(variants.first?.audioGroupID, "aac-hi")
+        XCTAssertEqual(variants.first?.audioURL?.absoluteString, "https://cdn.example.com/stream/audio/en.m3u8")
+        XCTAssertTrue(variants.first?.label.contains("+ Audio") == true)
+    }
+
+    func testArchiveExtractorZipSlipRejection() throws {
+        let base = URL(fileURLWithPath: "/tmp/idm_extract_root", isDirectory: true)
+        XCTAssertThrowsError(try ArchiveExtractor.safeDestinationURL(entryName: "../evil.txt", inside: base))
+        XCTAssertThrowsError(try ArchiveExtractor.safeDestinationURL(entryName: "/etc/passwd", inside: base))
+        XCTAssertThrowsError(try ArchiveExtractor.safeDestinationURL(entryName: "sub/../../escape.bin", inside: base))
+
+        let valid = try ArchiveExtractor.safeDestinationURL(entryName: "folder/movie.txt", inside: base)
+        XCTAssertTrue(valid.path.hasPrefix(base.standardizedFileURL.path + "/"))
+        XCTAssertEqual(valid.lastPathComponent, "movie.txt")
+    }
+
+    func testArchiveExtractorRoundTripStoredZip() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("idm_zip_test_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // Build a minimal valid Stored ZIP file containing "hello.txt"
+        let payload = Data("IDM iOS v1.4.0 ZIP64 Streaming Test!".utf8)
+        let nameData = Data("nested/hello.txt".utf8)
+        let crc = ArchiveExtractor.crc32(of: payload)
+        let size = UInt32(payload.count)
+
+        func u16(_ v: UInt16) -> Data { var x = v.littleEndian; return Data(bytes: &x, count: 2) }
+        func u32(_ v: UInt32) -> Data { var x = v.littleEndian; return Data(bytes: &x, count: 4) }
+
+        var zip = Data()
+        // Local File Header
+        zip.append(u32(0x04034b50))
+        zip.append(u16(20)) // version
+        zip.append(u16(0))  // flags
+        zip.append(u16(0))  // method = stored
+        zip.append(u16(0))  // mod time
+        zip.append(u16(0))  // mod date
+        zip.append(u32(crc))
+        zip.append(u32(size))
+        zip.append(u32(size))
+        zip.append(u16(UInt16(nameData.count)))
+        zip.append(u16(0))  // extra len
+        zip.append(nameData)
+        zip.append(payload)
+
+        let cdOffset = UInt32(zip.count)
+        // Central Directory Header
+        zip.append(u32(0x02014b50))
+        zip.append(u16(20)) // version made by
+        zip.append(u16(20)) // version needed
+        zip.append(u16(0))  // flags
+        zip.append(u16(0))  // method = stored
+        zip.append(u16(0))  // mod time
+        zip.append(u16(0))  // mod date
+        zip.append(u32(crc))
+        zip.append(u32(size))
+        zip.append(u32(size))
+        zip.append(u16(UInt16(nameData.count)))
+        zip.append(u16(0))  // extra len
+        zip.append(u16(0))  // comment len
+        zip.append(u16(0))  // disk start
+        zip.append(u16(0))  // internal attrs
+        zip.append(u32(0))  // external attrs
+        zip.append(u32(0))  // local header offset
+        zip.append(nameData)
+
+        let cdSize = UInt32(zip.count) - cdOffset
+        // End of Central Directory
+        zip.append(u32(0x06054b50))
+        zip.append(u16(0))  // disk num
+        zip.append(u16(0))  // cd disk
+        zip.append(u16(1))  // entries on disk
+        zip.append(u16(1))  // total entries
+        zip.append(u32(cdSize))
+        zip.append(u32(cdOffset))
+        zip.append(u16(0))  // comment len
+
+        let archiveURL = root.appendingPathComponent("sample.zip")
+        try zip.write(to: archiveURL)
+
+        let summary = try ArchiveExtractor.inspect(archiveURL: archiveURL)
+        XCTAssertEqual(summary.entryCount, 1)
+        XCTAssertEqual(summary.totalUncompressedBytes, Int64(payload.count))
+
+        let extractedDir = try await ArchiveExtractor.extract(archiveURL: archiveURL, to: root)
+        let extractedFile = extractedDir.appendingPathComponent("nested/hello.txt")
+        let readBack = try Data(contentsOf: extractedFile)
+        XCTAssertEqual(readBack, payload)
+    }
+
+    func testBackgroundSchedulerNextDateRollsToTomorrowWhenPassed() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 19, hour: 10, minute: 30))!
+        let next2AM = BackgroundScheduler.nextScheduledDate(forHour: 2, from: now, calendar: cal)
+        let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: next2AM)
+        XCTAssertEqual(comps.year, 2026)
+        XCTAssertEqual(comps.month, 12)
+        XCTAssertEqual(comps.day, 20)
+        XCTAssertEqual(comps.hour, 2)
+        XCTAssertEqual(comps.minute, 0)
+    }
 }

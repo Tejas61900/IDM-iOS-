@@ -211,6 +211,25 @@ final class DownloadManager: ObservableObject {
         }
     }
 
+    var hasActiveOrQueuedDownloads: Bool {
+        items.contains {
+            $0.status == .queued || $0.status == .probing || $0.status == .downloading || $0.status == .merging
+        }
+    }
+
+    func resumePausedForScheduledRun() {
+        var changed = false
+        for idx in items.indices where items[idx].status == .paused {
+            items[idx].status = .queued
+            items[idx].errorMessage = nil
+            changed = true
+        }
+        if changed {
+            saveItems()
+        }
+        processQueue()
+    }
+
     func clearCompleted() {
         items.removeAll { $0.status == .completed }
         saveItems()

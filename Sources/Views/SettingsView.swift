@@ -18,9 +18,17 @@ struct SettingsView: View {
         ("20%", 20),
         ("30%", 30)
     ]
+    private let overnightHours: [(label: String, hour: Int)] = [
+        ("12:00 AM", 0),
+        ("1:00 AM", 1),
+        ("2:00 AM", 2),
+        ("3:00 AM", 3),
+        ("4:00 AM", 4),
+        ("5:00 AM", 5)
+    ]
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0"
     }
 
     var body: some View {
@@ -65,6 +73,28 @@ struct SettingsView: View {
                     Toggle("Background Keep-Alive", isOn: $settings.backgroundKeepAlive)
                     Toggle("Keep Screen Awake", isOn: $settings.keepScreenAwake)
                     Toggle("Clipboard Link Auto-Detect", isOn: $settings.clipboardAutoDetect)
+                }
+
+                Section {
+                    Toggle("Overnight Queue Scheduler", isOn: $settings.overnightSchedulerEnabled)
+                        .onChange(of: settings.overnightSchedulerEnabled) { _ in
+                            BackgroundScheduler.shared.syncScheduleWithSettings()
+                        }
+
+                    if settings.overnightSchedulerEnabled {
+                        Picker("Earliest Start Time", selection: $settings.overnightStartHour) {
+                            ForEach(overnightHours, id: \.hour) { option in
+                                Text(option.label).tag(option.hour)
+                            }
+                        }
+                        .onChange(of: settings.overnightStartHour) { _ in
+                            BackgroundScheduler.shared.syncScheduleWithSettings()
+                        }
+                    }
+                } header: {
+                    Text("Overnight Scheduler (BGProcessingTask)")
+                } footer: {
+                    Text("Automatically wakes IDM iOS while plugged in to resume paused or queued downloads unattended.")
                 }
 
                 Section("Storage & Organization") {

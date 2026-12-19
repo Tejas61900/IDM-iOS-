@@ -194,6 +194,24 @@ struct HLSVariant: Identifiable, Hashable {
     let bandwidth: Int
     let resolution: String?
     let label: String
+    let audioURL: URL?
+    let audioGroupID: String?
+
+    init(
+        url: URL,
+        bandwidth: Int,
+        resolution: String?,
+        label: String,
+        audioURL: URL? = nil,
+        audioGroupID: String? = nil
+    ) {
+        self.url = url
+        self.bandwidth = bandwidth
+        self.resolution = resolution
+        self.label = label
+        self.audioURL = audioURL
+        self.audioGroupID = audioGroupID
+    }
 }
 
 struct BookmarkItem: Identifiable, Codable, Equatable {

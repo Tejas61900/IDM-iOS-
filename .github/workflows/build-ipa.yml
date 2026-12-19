@@ -56,7 +56,7 @@ jobs:
           import json, os, datetime, plistlib
           with open("build/Build/Products/Release-iphoneos/IDMiOS.app/Info.plist", "rb") as f:
               plist = plistlib.load(f)
-          version = plist.get("CFBundleShortVersionString", "1.3.0")
+          version = plist.get("CFBundleShortVersionString", "1.4.0")
           size = os.path.getsize("dist/IDM-iOS.ipa")
           today = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
           repo = os.environ["GITHUB_REPOSITORY"]
@@ -81,7 +81,7 @@ jobs:
                               "date": today,
                               "size": size,
                               "downloadURL": f"https://github.com/{repo}/releases/download/latest/IDM-iOS.ipa",
-                              "localizedDescription": f"IDM iOS v{version}: Dynamic Chunk Stealing, Refresh Expired Signed URL without losing progress, Token-Bucket Speed Limiter, Streaming SHA-256/MD5 Checksum Verifier, Smart Category Folders, Batch URL Queue, Wi-Fi/Battery Gates, idmios:// URL Scheme, and 1-tap External Player Handoff."
+                              "localizedDescription": f"IDM iOS v{version}: Split HLS Audio+Video (#EXT-X-MEDIA) with lossless fMP4 MP4 muxing, Streaming ZIP / ZIP64 Archive Extractor (~1 MB RAM, Zip Slip & CRC-32 verified), Overnight BGProcessingTask Queue Scheduler, plus 32T 5G Chunk Stealing & SHA-256 Verifier."
                           }
                       ]
                   }

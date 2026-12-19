@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/Tejas61900/IDM-iOS-/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.3.0-06B6D4?style=for-the-badge&logo=apple&logoColor=white" alt="Latest Release v1.3.0" />
+    <img src="https://img.shields.io/badge/Release-v1.4.0-06B6D4?style=for-the-badge&logo=apple&logoColor=white" alt="Latest Release v1.4.0" />
   </a>
   <a href="https://github.com/Tejas61900/IDM-iOS-/actions/workflows/build-ipa.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/Tejas61900/IDM-iOS-/build-ipa.yml?branch=main&style=for-the-badge&label=CI%20Build" alt="CI Build Status" />
@@ -20,7 +20,7 @@
 </h3>
 
 <p align="center">
-  <a href="https://github.com/Tejas61900/IDM-iOS-/releases/download/latest/IDM-iOS.ipa"><strong>⬇ Download Latest IPA (v1.3.0)</strong></a>
+  <a href="https://github.com/Tejas61900/IDM-iOS-/releases/download/latest/IDM-iOS.ipa"><strong>⬇ Download Latest IPA (v1.4.0)</strong></a>
   &nbsp;&bull;&nbsp;
   <a href="https://github.com/Tejas61900/IDM-iOS-/releases/download/latest/source.json"><strong>📦 SideStore / AltStore Source Feed</strong></a>
   &nbsp;&bull;&nbsp;
@@ -51,7 +51,9 @@
 | **🧲 Dynamic Chunk Stealing** | Automatically bisects slow tail chunks (`≥ 2 MB`) when fast threads finish so 5G downloads never stall at 99%. |
 | **🧩 Atomic Resumable Merge** | Merges multi-GB files in-place using **~1× disk space** (instead of 2×) inside a hidden temp file—resumable if interrupted, never leaves half-written corrupt files in **Files**. |
 | **🔄 Refresh Expired Links** | Detects HTTP `401 / 403 / 410` expired signed CDN links without deleting your saved chunks—paste a fresh link, verify size via `GET Range`, and resume right where you left off. |
-| **🌐 Browser + Media Sniffer** | Multi-tab `WKWebView` with private tabs, bookmarks, built-in ad/popup blocker, **cookie/session forwarding**, and automatic `.mp4` / `.m3u8` (HLS) detection with interactive quality picker & AES-128 decryption. |
+| **🌐 Browser + Split HLS Muxer** | Multi-tab `WKWebView` with private tabs, bookmarks, ad/popup blocker, **cookie/session forwarding**, `.mp4`/`.m3u8` sniffer, **Split HLS (`#EXT-X-MEDIA`) Audio+Video** with lossless `AVAssetExportPresetPassthrough` `.mp4` muxing, and AES-128 decryption. |
+| **📦 Streaming ZIP / ZIP64 Extractor** | Extracts multi-GB (>4 GB) ZIP64 archives right inside **Files** using Apple's native `Compression` framework (~1 MB constant RAM), with Zip Slip path-traversal protection, CRC-32 checks, and optional auto-delete. |
+| **🌙 Overnight Queue Scheduler** | Native `BGProcessingTask` scheduler lets iOS wake IDM iOS while plugged in overnight to finish paused or queued downloads unattended. |
 | **🛡️ Streaming SHA-256 / MD5** | Built-in `CryptoKit` checksum verifier that streams multi-GB files in 2 MB blocks (~2 MB RAM) with instant match/mismatch verification. |
 | **🗂️ Smart Category Folders** | Automatically sorts finished files via instant zero-copy APFS moves into **Videos**, **Audio**, **Archives**, **Documents**, and **Other**, exposed directly in Apple's **Files** app (`On My iPhone → IDM iOS`). |
 | **📋 Batch Queue & Controls** | Paste multi-line URL lists, cap download speed (token-bucket limiter), enforce **Wi-Fi-Only** or **Battery-Threshold** pause gates, and hand off 4K MKV/Atmos videos to **VLC / Infuse / Outplayer** in one tap. |
@@ -90,8 +92,8 @@ Create a 2-action Apple Shortcut named **Send to IDM iOS** (enable *Show in Shar
 
 ## 🗺️ Roadmap
 
-- **v1.3.0 (Current):** Dynamic Chunk Stealing, Refresh Expired Signed URLs, Token-Bucket Speed Limiter, Streaming SHA-256/MD5 Verifier, Smart Category Folders, Batch URL Queue, Wi-Fi/Battery Gates, `idmios://` URL Scheme, External Player Handoff.
-- **v1.4 (Next):** Split HLS Audio+Video (`#EXT-X-MEDIA`) + `.ts`/`.m4s` → `.mp4` remuxing, streaming ZIP64 / 7z / RAR5 archive extractor, `BGProcessingTask` nightly scheduler.
+- **v1.4.0 (Current):** Split HLS Audio+Video (`#EXT-X-MEDIA`) + lossless fMP4 `.mp4` muxing, streaming ZIP / ZIP64 archive extractor (~1 MB RAM, Zip Slip & CRC-32 verified), and overnight `BGProcessingTask` queue scheduler (still **1 App ID**, **0 extensions**, **~1.2 MB IPA**).
+- **v1.3.0:** Dynamic Chunk Stealing, Refresh Expired Signed URLs, Token-Bucket Speed Limiter, Streaming SHA-256/MD5 Verifier, Smart Category Folders, Batch URL Queue, Wi-Fi/Battery Gates, `idmios://` URL Scheme, External Player Handoff.
 - **v2.0:** Native BitTorrent & Magnet engine (`libtorrent` v2.x arm64 XCFramework with `posix_disk_io`, IPv6 dual-stack, uTP & DHT).
 
 ---
