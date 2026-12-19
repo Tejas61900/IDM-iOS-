@@ -404,7 +404,8 @@ final class TorrentManager: ObservableObject {
             }
 
             while await group.next() != nil {
-                if Task.isCancelled || (await coordinator.isAllDone()) {
+                let allDone = await coordinator.isAllDone()
+                if Task.isCancelled || allDone {
                     group.cancelAll()
                     break
                 }
