@@ -6,6 +6,7 @@ enum DownloadStatus: String, Codable, Equatable {
     case downloading
     case merging
     case paused
+    case awaitingRefresh
     case completed
     case failed
 }
@@ -13,6 +14,42 @@ enum DownloadStatus: String, Codable, Equatable {
 enum DownloadKind: String, Codable, Equatable {
     case http
     case hls
+}
+
+enum FileCategory: String, CaseIterable, Identifiable, Codable {
+    case videos = "Videos"
+    case audio = "Audio"
+    case archives = "Archives"
+    case documents = "Documents"
+    case other = "Other"
+
+    var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .videos: return "film"
+        case .audio: return "music.note"
+        case .archives: return "archivebox"
+        case .documents: return "doc.richtext"
+        case .other: return "doc"
+        }
+    }
+
+    static func classify(filename: String) -> FileCategory {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        switch ext {
+        case "mp4", "mkv", "mov", "m4v", "ts", "webm", "avi", "flv", "wmv", "3gp":
+            return .videos
+        case "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma", "aiff":
+            return .audio
+        case "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "dmg", "ipa", "apk":
+            return .archives
+        case "pdf", "epub", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "md", "json":
+            return .documents
+        default:
+            return .other
+        }
+    }
 }
 
 struct ChunkProgress: Identifiable, Codable, Equatable {
@@ -195,6 +232,26 @@ enum CookieFormatter {
 
         guard !matching.isEmpty else { return nil }
         return matching.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    }
+}
+
+enum BatchURLParser {
+    static func parse(_ raw: String) -> [URL] {
+        var seen = Set<String>()
+        var results: [URL] = []
+        for line in raw.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
+            guard let url = URL(string: trimmed),
+                  let scheme = url.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https"),
+                  url.host != nil else { continue }
+            let key = url.absoluteString
+            if seen.insert(key).inserted {
+                results.append(url)
+            }
+        }
+        return results
     }
 }
 

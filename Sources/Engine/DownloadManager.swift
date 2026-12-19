@@ -46,6 +46,9 @@ final class DownloadManager: ObservableObject {
     private init() {
         loadItems()
         updateRuntimeAssertions()
+        NetworkPowerMonitor.shared.onPolicyViolation = { [weak self] reason in
+            self?.pauseActiveForPolicy(reason: reason)
+        }
     }
 
     func enqueue(
@@ -80,8 +83,52 @@ final class DownloadManager: ObservableObject {
         processQueue()
     }
 
+    func enqueueBatch(urls: [URL], threadCount: Int? = nil, referer: String? = nil) {
+        let existingActive = Set(items.filter { $0.status != .completed }.map { $0.url.absoluteString })
+        for url in urls.reversed() {
+            guard !existingActive.contains(url.absoluteString) else { continue }
+            enqueue(url: url, threadCount: threadCount, referer: referer)
+        }
+    }
+
     func fetchHLSVariants(url: URL, referer: String?, userAgent: String?, cookieHeader: String?) async -> [HLSVariant] {
         (try? await hlsDownloader.fetchVariants(from: url, referer: referer, userAgent: userAgent, cookieHeader: cookieHeader)) ?? []
+    }
+
+    /// Replaces an expired signed URL while preserving all already-downloaded chunks on disk.
+    func refreshURL(for id: UUID, newURL: URL, referer: String? = nil, cookieHeader: String? = nil) async -> Result<Void, Error> {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else {
+            return .failure(NSError(domain: "DownloadManager", code: 1, userInfo: [NSLocalizedDescriptionKey: "Download item not found"]))
+        }
+
+        let item = items[idx]
+        let effectiveReferer = (referer?.isEmpty == false) ? referer : item.referer
+        let effectiveCookie = (cookieHeader?.isEmpty == false) ? cookieHeader : item.cookieHeader
+
+        do {
+            let probe = try await multiDownloader.probeWithRangeGet(
+                url: newURL,
+                referer: effectiveReferer,
+                userAgent: item.userAgent,
+                cookieHeader: effectiveCookie
+            )
+            if item.totalBytes > 0 && probe.totalBytes > 0 && probe.totalBytes != item.totalBytes {
+                return .failure(DownloadEngineError.remoteFileChanged(expected: item.totalBytes, actual: probe.totalBytes))
+            }
+            if let currentIdx = items.firstIndex(where: { $0.id == id }) {
+                items[currentIdx].url = newURL
+                items[currentIdx].resolvedURL = probe.finalURL
+                items[currentIdx].referer = effectiveReferer
+                items[currentIdx].cookieHeader = effectiveCookie
+                items[currentIdx].errorMessage = nil
+                items[currentIdx].status = .queued
+                saveItems()
+                processQueue()
+            }
+            return .success(())
+        } catch {
+            return .failure(error)
+        }
     }
 
     func pause(_ id: UUID) {
@@ -145,20 +192,65 @@ final class DownloadManager: ObservableObject {
         updateRuntimeAssertions()
     }
 
+    private func pauseActiveForPolicy(reason: String) {
+        var changed = false
+        for item in items where item.status == .downloading || item.status == .probing || item.status == .queued {
+            activeTasks[item.id]?.cancel()
+            activeTasks[item.id] = nil
+            lastProgressSaveAt[item.id] = nil
+            if let idx = items.firstIndex(where: { $0.id == item.id }) {
+                items[idx].status = .paused
+                items[idx].speedBytesPerSec = 0
+                items[idx].errorMessage = reason
+                changed = true
+            }
+        }
+        if changed {
+            saveItems()
+            updateRuntimeAssertions()
+        }
+    }
+
     func clearCompleted() {
         items.removeAll { $0.status == .completed }
         saveItems()
     }
 
-    func localFiles() -> [URL] {
-        guard let urls = try? fileManager.contentsOfDirectory(
+    /// Scans both the root Downloads directory and Smart Category subfolders.
+    func localFiles(category: FileCategory? = nil) -> [URL] {
+        var collected: [URL] = []
+        let keys: [URLResourceKey] = [.fileSizeKey, .creationDateKey, .isDirectoryKey]
+
+        if let enumerator = fileManager.enumerator(
             at: downloadsDirectory,
-            includingPropertiesForKeys: [.fileSizeKey, .creationDateKey],
+            includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles]
-        ) else {
-            return []
+        ) {
+            for case let fileURL as URL in enumerator {
+                let isDir = (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                if !isDir {
+                    if let category {
+                        if FileCategory.classify(filename: fileURL.lastPathComponent) == category {
+                            collected.append(fileURL)
+                        }
+                    } else {
+                        collected.append(fileURL)
+                    }
+                }
+            }
         }
-        return urls.sorted { $0.lastPathComponent.lowercased() < $1.lastPathComponent.lowercased() }
+
+        return collected.sorted { $0.lastPathComponent.lowercased() < $1.lastPathComponent.lowercased() }
+    }
+
+    private func destinationDirectory(for filename: String) -> URL {
+        guard AppSettings.shared.smartCategoryFolders else {
+            return downloadsDirectory
+        }
+        let category = FileCategory.classify(filename: filename)
+        let dir = downloadsDirectory.appendingPathComponent(category.rawValue, isDirectory: true)
+        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
     }
 
     private func tempDirectory(for id: UUID) -> URL {
@@ -171,7 +263,16 @@ final class DownloadManager: ObservableObject {
     }
 
     private func processQueue() {
-        let maxConcurrent = max(1, AppSettings.shared.maxConcurrentDownloads)
+        let settings = AppSettings.shared
+        if let blockReason = NetworkPowerMonitor.shared.blockingReason(
+            wifiOnly: settings.wifiOnlyDownloads,
+            minBatteryPercent: settings.pauseBelowBatteryPercent
+        ) {
+            pauseActiveForPolicy(reason: blockReason)
+            return
+        }
+
+        let maxConcurrent = max(1, settings.maxConcurrentDownloads)
         let runningCount = activeTasks.count
         guard runningCount < maxConcurrent else {
             updateRuntimeAssertions()
@@ -219,9 +320,11 @@ final class DownloadManager: ObservableObject {
         let currentItem = items[startIdx]
         let destDir = downloadsDirectory
         let maxRetries = AppSettings.shared.autoRetryCount
+        let enableDynamicStealing = AppSettings.shared.dynamicChunkStealing
+        let speedLimit = AppSettings.shared.speedLimitBytesPerSec
 
         do {
-            let outputURL: URL
+            var outputURL: URL
             if currentItem.kind == .hls {
                 if let idx = items.firstIndex(where: { $0.id == id }) {
                     items[idx].status = .downloading
@@ -255,6 +358,8 @@ final class DownloadManager: ObservableObject {
                     tempDirectory: tempDir,
                     destinationDirectory: destDir,
                     maxRetries: maxRetries,
+                    enableDynamicStealing: enableDynamicStealing,
+                    speedLimitBytesPerSec: speedLimit,
                     onChunksInitialized: { [weak self] chunks, totalBytes, supportsRange, discoveredFilename, finalURL in
                         await MainActor.run {
                             guard let self, let idx = self.items.firstIndex(where: { $0.id == id }) else { return }
@@ -302,6 +407,25 @@ final class DownloadManager: ObservableObject {
                 )
             }
 
+            // Atomic same-volume move into Smart Category Folder (zero extra disk copy)
+            let categoryDir = destinationDirectory(for: outputURL.lastPathComponent)
+            if categoryDir.standardizedFileURL != outputURL.deletingLastPathComponent().standardizedFileURL {
+                var target = categoryDir.appendingPathComponent(outputURL.lastPathComponent)
+                if fileManager.fileExists(atPath: target.path) {
+                    let ext = target.pathExtension
+                    let stem = target.deletingPathExtension().lastPathComponent
+                    var counter = 1
+                    while fileManager.fileExists(atPath: target.path) {
+                        let nextName = ext.isEmpty ? "\(stem) (\(counter))" : "\(stem) (\(counter)).\(ext)"
+                        target = categoryDir.appendingPathComponent(nextName)
+                        counter += 1
+                    }
+                }
+                if (try? fileManager.moveItem(at: outputURL, to: target)) != nil {
+                    outputURL = target
+                }
+            }
+
             if let idx = items.firstIndex(where: { $0.id == id }) {
                 let finalSize = (try? fileManager.attributesOfItem(atPath: outputURL.path)[.size] as? Int64) ?? items[idx].downloadedBytes
                 items[idx].status = .completed
@@ -315,6 +439,13 @@ final class DownloadManager: ObservableObject {
             }
         } catch is CancellationError {
             // Pause already updated status
+        } catch let engineError as DownloadEngineError {
+            if let idx = items.firstIndex(where: { $0.id == id }), items[idx].status != .paused {
+                items[idx].status = .awaitingRefresh
+                items[idx].speedBytesPerSec = 0
+                items[idx].errorMessage = engineError.localizedDescription
+                saveItems()
+            }
         } catch {
             if let idx = items.firstIndex(where: { $0.id == id }), items[idx].status != .paused {
                 items[idx].status = .failed

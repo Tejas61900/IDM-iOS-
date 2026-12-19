@@ -4,7 +4,7 @@ import UIKit
 
 /// Keeps active 32-thread downloads alive when the user switches apps or locks the iPhone.
 /// Uses a silent, mix-with-others audio session (zero audible output, never interrupts music)
-/// paired with a UIKit background task assertion.
+/// paired with a UIKit background task assertion and automatic interruption recovery.
 @MainActor
 final class BackgroundKeepAlive {
     static let shared = BackgroundKeepAlive()
@@ -13,7 +13,23 @@ final class BackgroundKeepAlive {
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var isActive = false
 
-    private init() {}
+    private init() {
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let type = typeRaw.flatMap(AVAudioSession.InterruptionType.init(rawValue:))
+            Task { @MainActor in
+                guard let self, self.isActive else { return }
+                if type == .ended {
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                    self.audioPlayer?.play()
+                }
+            }
+        }
+    }
 
     func setActive(_ active: Bool) {
         if active {
@@ -69,7 +85,6 @@ final class BackgroundKeepAlive {
         }
     }
 
-    /// Generates a minimal valid PCM 16-bit mono silent WAV in memory (no bundled audio file needed).
     private static func makeSilentWAVData(durationSeconds: Int, sampleRate: Int) -> Data {
         let numSamples = durationSeconds * sampleRate
         let dataSize = UInt32(numSamples * 2)
@@ -80,16 +95,16 @@ final class BackgroundKeepAlive {
         wav.append(littleEndian: chunkSize)
         wav.append(contentsOf: "WAVE".utf8)
         wav.append(contentsOf: "fmt ".utf8)
-        wav.append(littleEndian: UInt32(16))        // PCM subchunk size
-        wav.append(littleEndian: UInt16(1))         // PCM format
-        wav.append(littleEndian: UInt16(1))         // Mono
+        wav.append(littleEndian: UInt32(16))
+        wav.append(littleEndian: UInt16(1))
+        wav.append(littleEndian: UInt16(1))
         wav.append(littleEndian: UInt32(sampleRate))
-        wav.append(littleEndian: UInt32(sampleRate * 2)) // ByteRate
-        wav.append(littleEndian: UInt16(2))         // BlockAlign
-        wav.append(littleEndian: UInt16(16))        // BitsPerSample
+        wav.append(littleEndian: UInt32(sampleRate * 2))
+        wav.append(littleEndian: UInt16(2))
+        wav.append(littleEndian: UInt16(16))
         wav.append(contentsOf: "data".utf8)
         wav.append(littleEndian: dataSize)
-        wav.append(Data(count: Int(dataSize)))      // All-zero silent PCM samples
+        wav.append(Data(count: Int(dataSize)))
         return wav
     }
 }

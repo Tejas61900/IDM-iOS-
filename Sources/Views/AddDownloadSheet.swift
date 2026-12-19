@@ -1,10 +1,19 @@
 import SwiftUI
 
+enum AddDownloadMode: String, CaseIterable, Identifiable {
+    case single = "Single URL"
+    case batch = "Batch Queue"
+
+    var id: String { rawValue }
+}
+
 struct AddDownloadSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var settings = AppSettings.shared
 
+    @State private var mode: AddDownloadMode = .single
     @State private var urlString: String
+    @State private var batchText: String = ""
     @State private var customFilename: String = ""
     @State private var threadCount: Int = AppSettings.shared.defaultThreadCount
     @State private var referer: String = ""
@@ -23,58 +32,99 @@ struct AddDownloadSheet: View {
         urlString.lowercased().contains(".m3u8")
     }
 
+    private var parsedBatchURLs: [URL] {
+        BatchURLParser.parse(batchText)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section("Download URL") {
-                    TextField("https://example.com/file.zip or .m3u8", text: $urlString)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                        .onChange(of: urlString) { _ in
-                            hlsVariants = []
-                            selectedVariantURL = nil
+                Section {
+                    Picker("Mode", selection: $mode) {
+                        ForEach(AddDownloadMode.allCases) { item in
+                            Text(item.rawValue).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                if mode == .single {
+                    Section("Download URL") {
+                        TextField("https://example.com/file.zip or .m3u8", text: $urlString)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .onChange(of: urlString) { _ in
+                                hlsVariants = []
+                                selectedVariantURL = nil
+                                showError = false
+                            }
+
+                        Button {
+                            if let paste = UIPasteboard.general.string {
+                                urlString = paste.trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                        } label: {
+                            Label("Paste from Clipboard", systemImage: "doc.on.clipboard")
                         }
 
-                    Button {
-                        if let paste = UIPasteboard.general.string {
-                            urlString = paste.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if isHLSURL {
+                            Button {
+                                probeHLSQualities()
+                            } label: {
+                                HStack {
+                                    Label("Check Available HLS Qualities", systemImage: "slider.horizontal.3")
+                                    Spacer()
+                                    if isCheckingHLS {
+                                        ProgressView().controlSize(.small)
+                                    }
+                                }
+                            }
+                            .disabled(isCheckingHLS)
                         }
-                    } label: {
-                        Label("Paste from Clipboard", systemImage: "doc.on.clipboard")
                     }
 
-                    if isHLSURL {
-                        Button {
-                            probeHLSQualities()
-                        } label: {
-                            HStack {
-                                Label("Check Available HLS Qualities", systemImage: "slider.horizontal.3")
-                                Spacer()
-                                if isCheckingHLS {
-                                    ProgressView().controlSize(.small)
+                    if !hlsVariants.isEmpty {
+                        Section("HLS Quality") {
+                            Picker("Quality", selection: $selectedVariantURL) {
+                                Text("Auto (Best)").tag(URL?.none)
+                                ForEach(hlsVariants) { variant in
+                                    Text(variant.label).tag(URL?.some(variant.url))
                                 }
                             }
                         }
-                        .disabled(isCheckingHLS)
                     }
-                }
+                } else {
+                    Section("Batch URLs (one per line, # comments ignored)") {
+                        TextEditor(text: $batchText)
+                            .frame(minHeight: 130)
+                            .font(.caption.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .onChange(of: batchText) { _ in showError = false }
 
-                if !hlsVariants.isEmpty {
-                    Section("HLS Quality") {
-                        Picker("Quality", selection: $selectedVariantURL) {
-                            Text("Auto (Best)").tag(URL?.none)
-                            ForEach(hlsVariants) { variant in
-                                Text(variant.label).tag(URL?.some(variant.url))
+                        HStack {
+                            Button {
+                                if let paste = UIPasteboard.general.string {
+                                    batchText = paste
+                                }
+                            } label: {
+                                Label("Paste List", systemImage: "doc.on.clipboard")
                             }
+                            Spacer()
+                            Text("\(parsedBatchURLs.count) valid URL\(parsedBatchURLs.count == 1 ? "" : "s")")
+                                .font(.caption.bold())
+                                .foregroundStyle(parsedBatchURLs.isEmpty ? .secondary : .cyan)
                         }
                     }
                 }
 
                 Section("Options") {
-                    TextField("Filename (auto-detected if blank)", text: $customFilename)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    if mode == .single {
+                        TextField("Filename (auto-detected if blank)", text: $customFilename)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
 
                     Stepper("Threads: \(threadCount)", value: $threadCount, in: 1...32)
 
@@ -101,20 +151,20 @@ struct AddDownloadSheet: View {
 
                 if showError {
                     Section {
-                        Text("Please enter a valid http:// or https:// URL.")
+                        Text(mode == .single ? "Please enter a valid http:// or https:// URL." : "No valid http:// or https:// URLs found in the batch list.")
                             .foregroundStyle(.red)
                             .font(.footnote)
                     }
                 }
             }
-            .navigationTitle("New Download")
+            .navigationTitle(mode == .single ? "New Download" : "Batch Queue")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Start") {
+                    Button(mode == .single ? "Start" : "Queue All") {
                         startDownload()
                     }
                     .bold()
@@ -142,6 +192,23 @@ struct AddDownloadSheet: View {
     }
 
     private func startDownload() {
+        let ref = referer.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if mode == .batch {
+            let urls = parsedBatchURLs
+            guard !urls.isEmpty else {
+                showError = true
+                return
+            }
+            DownloadManager.shared.enqueueBatch(
+                urls: urls,
+                threadCount: threadCount,
+                referer: ref.isEmpty ? nil : ref
+            )
+            dismiss()
+            return
+        }
+
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let baseURL = URL(string: trimmed),
               let scheme = baseURL.scheme?.lowercased(),
@@ -152,7 +219,6 @@ struct AddDownloadSheet: View {
 
         let targetURL = selectedVariantURL ?? baseURL
         let name = customFilename.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ref = referer.trimmingCharacters(in: .whitespacesAndNewlines)
 
         DownloadManager.shared.enqueue(
             url: targetURL,

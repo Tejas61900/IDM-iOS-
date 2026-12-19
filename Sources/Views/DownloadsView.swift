@@ -18,6 +18,7 @@ struct DownloadsView: View {
     @State private var prefillURL: String = ""
     @State private var detectedClipboardURL: String?
     @State private var lastDismissedClipboardURL: String?
+    @State private var refreshTargetItem: DownloadItem?
 
     private var filteredItems: [DownloadItem] {
         switch filter {
@@ -71,21 +72,37 @@ struct DownloadsView: View {
                     Spacer()
                     ContentUnavailableViewCompat(
                         title: "No Downloads",
-                        subtitle: "Tap + to paste a download link, or use the Browser tab to capture videos automatically.",
+                        subtitle: "Tap + to paste a link or batch queue, or use the Browser tab to capture media automatically.",
                         systemImage: "arrow.down.circle"
                     )
                     Spacer()
                 } else {
                     List {
                         ForEach(filteredItems) { item in
-                            DownloadRowView(item: item)
-                                .swipeActions(edge: .trailing) {
-                                    Button(role: .destructive) {
-                                        manager.delete(item.id, deleteLocalFile: true)
+                            DownloadRowView(item: item) {
+                                refreshTargetItem = item
+                            }
+                            .contextMenu {
+                                if item.status != .completed && item.kind == .http {
+                                    Button {
+                                        refreshTargetItem = item
                                     } label: {
-                                        Label("Delete", systemImage: "trash")
+                                        Label("Refresh Download Link", systemImage: "arrow.triangle.2.circlepath")
                                     }
                                 }
+                                Button(role: .destructive) {
+                                    manager.delete(item.id, deleteLocalFile: true)
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    manager.delete(item.id, deleteLocalFile: true)
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                            }
                         }
                     }
                     .listStyle(.plain)
@@ -118,6 +135,9 @@ struct DownloadsView: View {
             }
             .sheet(isPresented: $showAddSheet) {
                 AddDownloadSheet(initialURL: prefillURL)
+            }
+            .sheet(item: $refreshTargetItem) { item in
+                RefreshLinkSheet(item: item)
             }
             .onAppear {
                 checkClipboardForURL()
@@ -193,6 +213,7 @@ struct DownloadsView: View {
 
 struct DownloadRowView: View {
     let item: DownloadItem
+    var onRequestRefreshLink: () -> Void
     @ObservedObject private var manager = DownloadManager.shared
 
     var body: some View {
@@ -232,7 +253,7 @@ struct DownloadRowView: View {
 
             if item.status != .completed {
                 ProgressView(value: item.progress)
-                    .tint(item.status == .failed ? .red : (item.status == .merging ? .purple : .cyan))
+                    .tint(progressTint)
 
                 if item.kind == .http && item.chunks.count > 1 && item.status == .downloading {
                     HStack(spacing: item.chunks.count > 16 ? 1 : 2) {
@@ -273,15 +294,31 @@ struct DownloadRowView: View {
                     Text("Finalizing file...")
                         .font(.caption2)
                         .foregroundStyle(.purple)
-                } else if let err = item.errorMessage, item.status == .failed {
+                } else if item.status == .awaitingRefresh {
+                    Button("Refresh Link") {
+                        onRequestRefreshLink()
+                    }
+                    .font(.caption2.bold())
+                    .foregroundStyle(.orange)
+                    .buttonStyle(.plain)
+                } else if let err = item.errorMessage, (item.status == .failed || item.status == .paused) {
                     Text(err)
                         .font(.caption2)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(item.status == .failed ? .red : .yellow)
                         .lineLimit(1)
                 }
             }
         }
         .padding(.vertical, 6)
+    }
+
+    private var progressTint: Color {
+        switch item.status {
+        case .failed: return .red
+        case .merging: return .purple
+        case .awaitingRefresh: return .orange
+        default: return .cyan
+        }
     }
 
     @ViewBuilder
@@ -293,6 +330,7 @@ struct DownloadRowView: View {
             case .downloading: return ("Downloading", .cyan)
             case .merging: return ("Merging", .purple)
             case .paused: return ("Paused", .yellow)
+            case .awaitingRefresh: return ("Link Expired", .orange)
             case .completed: return ("Completed", .green)
             case .failed: return ("Failed", .red)
             }
@@ -328,6 +366,15 @@ struct DownloadRowView: View {
                     .foregroundStyle(.cyan)
             }
             .buttonStyle(.plain)
+        case .awaitingRefresh:
+            Button {
+                onRequestRefreshLink()
+            } label: {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(.orange)
+            }
+            .buttonStyle(.plain)
         case .completed:
             Image(systemName: "checkmark.circle.fill")
                 .font(.title3)
@@ -335,6 +382,104 @@ struct DownloadRowView: View {
         case .merging:
             ProgressView()
                 .controlSize(.small)
+        }
+    }
+}
+
+struct RefreshLinkSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let item: DownloadItem
+
+    @State private var newURLString: String = ""
+    @State private var newReferer: String = ""
+    @State private var isVerifying = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Preserve Downloaded Progress") {
+                    Text(item.filename)
+                        .font(.subheadline.weight(.semibold))
+                    if item.totalBytes > 0 {
+                        Text("Already downloaded: \(Formatters.bytes(item.downloadedBytes)) / \(Formatters.bytes(item.totalBytes))")
+                            .font(.caption)
+                            .foregroundStyle(.cyan)
+                    }
+                    Text("Paste a fresh download URL for the same file. IDM iOS verifies the file size with GET Range before resuming from your saved chunks.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("New Download URL") {
+                    TextField("https://...", text: $newURLString)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+
+                    Button {
+                        if let paste = UIPasteboard.general.string {
+                            newURLString = paste.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    } label: {
+                        Label("Paste from Clipboard", systemImage: "doc.on.clipboard")
+                    }
+
+                    TextField("Referer (optional)", text: $newReferer)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle("Refresh Link")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isVerifying ? "Verifying..." : "Verify & Resume") {
+                        applyRefresh()
+                    }
+                    .bold()
+                    .disabled(isVerifying)
+                }
+            }
+        }
+    }
+
+    private func applyRefresh() {
+        let trimmed = newURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            errorMessage = "Please enter a valid http:// or https:// URL."
+            return
+        }
+        isVerifying = true
+        errorMessage = nil
+        let ref = newReferer.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            let result = await DownloadManager.shared.refreshURL(
+                for: item.id,
+                newURL: url,
+                referer: ref.isEmpty ? nil : ref
+            )
+            isVerifying = false
+            switch result {
+            case .success:
+                dismiss()
+            case .failure(let err):
+                errorMessage = err.localizedDescription
+            }
         }
     }
 }

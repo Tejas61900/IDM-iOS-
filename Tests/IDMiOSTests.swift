@@ -135,7 +135,6 @@ final class IDMiOSTests: XCTestCase {
         let part1 = Data(repeating: 0x22, count: 1000)
         let part2 = Data(repeating: 0x33, count: 1000)
 
-        // Simulate crash partway through writing chunk 1 (with extra trailing garbage bytes in .merging.tmp)
         let partialMerged = part0 + Data(repeating: 0xFF, count: 400)
         try partialMerged.write(to: tempDir.appendingPathComponent(".merging.tmp"))
         try Data("1".utf8).write(to: tempDir.appendingPathComponent(".merge_next_index"))
@@ -165,5 +164,59 @@ final class IDMiOSTests: XCTestCase {
         XCTAssertEqual(mergedData, part0 + part1 + part2)
         let destFiles = try fm.contentsOfDirectory(at: destDir, includingPropertiesForKeys: nil)
         XCTAssertEqual(destFiles.count, 1)
+    }
+
+    func testDynamicChunkStealingInclusiveBounds() {
+        let initial = [
+            ChunkProgress(id: 0, startByte: 0, endByte: 9_999_999, downloadedBytes: 2_000_000, isCompleted: false)
+        ]
+        let tracker = AtomicProgressTracker(chunks: initial)
+        let stolen = tracker.stealHalfOfLargestActiveChunk(minRemainingBytes: 2_097_152, cooldownSeconds: 0)
+        XCTAssertNotNil(stolen)
+
+        let all = tracker.snapshot().sorted { $0.startByte < $1.startByte }
+        XCTAssertEqual(all.count, 2)
+        XCTAssertEqual(all[0].startByte, 0)
+        XCTAssertEqual(all[0].endByte + 1, all[1].startByte)
+        XCTAssertEqual(all[1].endByte, 9_999_999)
+        XCTAssertEqual(all[0].totalBytes + all[1].totalBytes, 10_000_000)
+    }
+
+    func testStreamingChecksumSHA256AndMD5() async throws {
+        let fm = FileManager.default
+        let fileURL = fm.temporaryDirectory.appendingPathComponent("checksum_\(UUID().uuidString).txt")
+        try Data("hello world".utf8).write(to: fileURL)
+        defer { try? fm.removeItem(at: fileURL) }
+
+        let sha = try await ChecksumVerifier.computeHash(for: fileURL, algorithm: .sha256)
+        XCTAssertEqual(sha, "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9")
+        XCTAssertTrue(ChecksumVerifier.matches(computed: sha, expected: "SHA256: B94D27B9934D3E08A52E52D7DA7DABFAC484EFE37A5380EE9088F7ACE2EFCDE9"))
+
+        let md5 = try await ChecksumVerifier.computeHash(for: fileURL, algorithm: .md5)
+        XCTAssertEqual(md5, "5eb63bbbe01eeed093cb22bb8f5acdc3")
+    }
+
+    func testFileCategoryClassification() {
+        XCTAssertEqual(FileCategory.classify(filename: "Movie.4K.HEVC.mkv"), .videos)
+        XCTAssertEqual(FileCategory.classify(filename: "Soundtrack.flac"), .audio)
+        XCTAssertEqual(FileCategory.classify(filename: "Ubuntu_24.04.iso"), .archives)
+        XCTAssertEqual(FileCategory.classify(filename: "Guide.pdf"), .documents)
+        XCTAssertEqual(FileCategory.classify(filename: "random.bin"), .other)
+    }
+
+    func testBatchURLParserDeduplicationAndComments() {
+        let raw = """
+        # Linux ISOs
+        https://example.com/a.iso
+        https://example.com/b.mp4
+        https://example.com/a.iso
+        not-a-url
+        ftp://ignored.com/file.bin
+        """
+        let parsed = BatchURLParser.parse(raw)
+        XCTAssertEqual(parsed.map(\.absoluteString), [
+            "https://example.com/a.iso",
+            "https://example.com/b.mp4"
+        ])
     }
 }

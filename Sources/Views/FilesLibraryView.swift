@@ -3,24 +3,31 @@ import QuickLook
 
 struct FilesLibraryView: View {
     @ObservedObject var manager = DownloadManager.shared
+    @State private var selectedCategory: FileCategory? = nil
     @State private var files: [URL] = []
     @State private var previewURL: URL?
     @State private var shareURL: URL?
+    @State private var checksumURL: URL?
 
     var body: some View {
         NavigationStack {
-            Group {
+            VStack(spacing: 0) {
+                categoryFilterBar
+
                 if files.isEmpty {
+                    Spacer()
                     ContentUnavailableViewCompat(
-                        title: "No Downloaded Files",
-                        subtitle: "Completed downloads appear here and are also accessible in Apple's Files app under On My iPhone → IDM iOS.",
-                        systemImage: "folder"
+                        title: selectedCategory == nil ? "No Downloaded Files" : "No \(selectedCategory!.rawValue)",
+                        subtitle: "Completed downloads appear here and in Apple's Files app under On My iPhone → IDM iOS.",
+                        systemImage: selectedCategory?.systemImage ?? "folder"
                     )
+                    Spacer()
                 } else {
                     List {
                         ForEach(files, id: \.self) { url in
+                            let category = FileCategory.classify(filename: url.lastPathComponent)
                             HStack(spacing: 12) {
-                                Image(systemName: iconForFile(url))
+                                Image(systemName: category.systemImage)
                                     .font(.title2)
                                     .foregroundStyle(.cyan)
                                     .frame(width: 32)
@@ -30,20 +37,44 @@ struct FilesLibraryView: View {
                                         .font(.subheadline.weight(.medium))
                                         .lineLimit(2)
 
-                                    Text(fileSizeString(url))
+                                    Text("\(fileSizeString(url)) • \(category.rawValue)")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
 
                                 Spacer()
 
-                                Button {
-                                    shareURL = url
+                                Menu {
+                                    Button {
+                                        previewURL = url
+                                    } label: {
+                                        Label("Quick Preview", systemImage: "eye")
+                                    }
+
+                                    if category == .videos {
+                                        Button {
+                                            shareURL = url
+                                        } label: {
+                                            Label("Open in External Player (VLC / Infuse)", systemImage: "play.rectangle")
+                                        }
+                                    }
+
+                                    Button {
+                                        checksumURL = url
+                                    } label: {
+                                        Label("Verify Checksum (SHA-256 / MD5)", systemImage: "checkmark.shield")
+                                    }
+
+                                    Button {
+                                        shareURL = url
+                                    } label: {
+                                        Label("Share / Export", systemImage: "square.and.arrow.up")
+                                    }
                                 } label: {
-                                    Image(systemName: "square.and.arrow.up")
+                                    Image(systemName: "ellipsis.circle")
+                                        .font(.title3)
                                         .foregroundStyle(.cyan)
                                 }
-                                .buttonStyle(.plain)
                             }
                             .contentShape(Rectangle())
                             .onTapGesture {
@@ -76,6 +107,9 @@ struct FilesLibraryView: View {
             .onChange(of: manager.items) { _ in
                 reloadFiles()
             }
+            .onChange(of: selectedCategory) { _ in
+                reloadFiles()
+            }
             .quickLookPreview($previewURL)
             .sheet(item: Binding(
                 get: { shareURL.map { ShareItem(url: $0) } },
@@ -83,26 +117,168 @@ struct FilesLibraryView: View {
             )) { item in
                 ShareSheet(activityItems: [item.url])
             }
+            .sheet(item: Binding(
+                get: { checksumURL.map { ShareItem(url: $0) } },
+                set: { checksumURL = $0?.url }
+            )) { item in
+                ChecksumSheet(fileURL: item.url)
+            }
         }
     }
 
+    private var categoryFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                categoryPill(title: "All", isSelected: selectedCategory == nil) {
+                    selectedCategory = nil
+                }
+                ForEach(FileCategory.allCases) { category in
+                    categoryPill(title: category.rawValue, isSelected: selectedCategory == category) {
+                        selectedCategory = category
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+    }
+
+    private func categoryPill(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.bold())
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(isSelected ? Color.cyan : Color.secondary.opacity(0.18))
+                .foregroundStyle(isSelected ? .black : .primary)
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
     private func reloadFiles() {
-        files = manager.localFiles()
+        files = manager.localFiles(category: selectedCategory)
     }
 
     private func fileSizeString(_ url: URL) -> String {
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         return Formatters.bytes(Int64(size))
     }
+}
 
-    private func iconForFile(_ url: URL) -> String {
-        switch url.pathExtension.lowercased() {
-        case "mp4", "mov", "m4v", "mkv", "ts", "webm": return "film"
-        case "mp3", "m4a", "aac", "flac", "wav": return "music.note"
-        case "zip", "rar", "7z", "tar", "gz": return "archivebox"
-        case "pdf": return "doc.richtext"
-        case "jpg", "jpeg", "png", "webp": return "photo"
-        default: return "doc"
+struct ChecksumSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let fileURL: URL
+
+    @State private var algorithm: ChecksumAlgorithm = .sha256
+    @State private var expectedHash: String = ""
+    @State private var computedHash: String = ""
+    @State private var progress: Double = 0
+    @State private var isComputing = false
+    @State private var copied = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("File") {
+                    Text(fileURL.lastPathComponent)
+                        .font(.subheadline.weight(.semibold))
+                    Picker("Algorithm", selection: $algorithm) {
+                        ForEach(ChecksumAlgorithm.allCases) { algo in
+                            Text(algo.rawValue).tag(algo)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: algorithm) { _ in
+                        computedHash = ""
+                        progress = 0
+                    }
+                }
+
+                Section("Expected Checksum (Optional)") {
+                    TextField("Paste expected SHA-256 or MD5 hash", text: $expectedHash)
+                        .font(.caption.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+
+                Section("Result") {
+                    if isComputing {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: progress)
+                                .tint(.cyan)
+                            Text("Streaming hash... \(Int(progress * 100))%")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if !computedHash.isEmpty {
+                        Text(computedHash)
+                            .font(.caption2.monospaced())
+                            .textSelection(.enabled)
+
+                        if !expectedHash.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            let ok = ChecksumVerifier.matches(computed: computedHash, expected: expectedHash)
+                            Label(
+                                ok ? "Checksum Verified (Exact Match)" : "Checksum Mismatch",
+                                systemImage: ok ? "checkmark.seal.fill" : "xmark.octagon.fill"
+                            )
+                            .font(.subheadline.bold())
+                            .foregroundStyle(ok ? .green : .red)
+                        }
+
+                        Button {
+                            UIPasteboard.general.string = computedHash
+                            copied = true
+                        } label: {
+                            Label(copied ? "Copied!" : "Copy Digest", systemImage: "doc.on.doc")
+                        }
+                    } else if let errorMessage {
+                        Text(errorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    } else {
+                        Button {
+                            compute()
+                        } label: {
+                            Label("Compute \(algorithm.rawValue)", systemImage: "checkmark.shield")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Checksum Verifier")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func compute() {
+        isComputing = true
+        copied = false
+        errorMessage = nil
+        progress = 0
+        let algo = algorithm
+        Task {
+            do {
+                let digest = try await ChecksumVerifier.computeHash(for: fileURL, algorithm: algo) { p in
+                    await MainActor.run {
+                        self.progress = p
+                    }
+                }
+                await MainActor.run {
+                    self.computedHash = digest
+                    self.isComputing = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.errorMessage = error.localizedDescription
+                    self.isComputing = false
+                }
+            }
         }
     }
 }

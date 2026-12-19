@@ -1,6 +1,20 @@
 import Foundation
 import UniformTypeIdentifiers
 
+enum DownloadEngineError: LocalizedError {
+    case linkExpired(statusCode: Int)
+    case remoteFileChanged(expected: Int64, actual: Int64)
+
+    var errorDescription: String? {
+        switch self {
+        case .linkExpired(let code):
+            return "Download link expired (HTTP \(code)). Tap Refresh Link to resume without losing progress."
+        case .remoteFileChanged(let expected, let actual):
+            return "Remote file size changed (\(Formatters.bytes(actual)) vs \(Formatters.bytes(expected)))."
+        }
+    }
+}
+
 struct ProbeResult {
     let totalBytes: Int64
     let supportsRange: Bool
@@ -23,6 +37,7 @@ final class MultiThreadDownloader {
     func probe(url: URL, referer: String?, userAgent: String?, cookieHeader: String? = nil) async throws -> ProbeResult {
         var headReq = URLRequest(url: url)
         headReq.httpMethod = "HEAD"
+        headReq.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         applyHeaders(&headReq, referer: referer, userAgent: userAgent, cookieHeader: cookieHeader)
 
         if let (_, response) = try? await probeSession.data(for: headReq),
@@ -43,14 +58,22 @@ final class MultiThreadDownloader {
             }
         }
 
-        // Fallback: GET Range: bytes=0-0
+        return try await probeWithRangeGet(url: url, referer: referer, userAgent: userAgent, cookieHeader: cookieHeader)
+    }
+
+    /// Always uses GET Range: bytes=0-0 (never HEAD), since many S3/CloudFront presigned URLs are GET-only.
+    func probeWithRangeGet(url: URL, referer: String?, userAgent: String?, cookieHeader: String? = nil) async throws -> ProbeResult {
         var rangeReq = URLRequest(url: url)
         rangeReq.httpMethod = "GET"
         rangeReq.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        rangeReq.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         applyHeaders(&rangeReq, referer: referer, userAgent: userAgent, cookieHeader: cookieHeader)
 
         let (_, response) = try await probeSession.data(for: rangeReq)
         if let http = response as? HTTPURLResponse {
+            if http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 410 {
+                throw DownloadEngineError.linkExpired(statusCode: http.statusCode)
+            }
             let finalURL = http.url ?? url
             let filename = resolveFilename(
                 contentDisposition: http.value(forHTTPHeaderField: "Content-Disposition"),
@@ -99,7 +122,7 @@ final class MultiThreadDownloader {
         if let nextIndex = readMergeNextIndex(from: mergeStateURL),
            let attrs = try? fm.attributesOfItem(atPath: mergingURL.path),
            let mergedSize = attrs[.size] as? Int64 {
-            let sorted = chunks.sorted { $0.id < $1.id }
+            let sorted = chunks.sorted { $0.startByte < $1.startByte }
             let expectedMergedPrefix: Int64 = nextIndex < sorted.count ? sorted[nextIndex].startByte : sorted.reduce(0) { $0 + $1.totalBytes }
             total += min(mergedSize, expectedMergedPrefix)
             for idx in nextIndex..<sorted.count {
@@ -134,6 +157,8 @@ final class MultiThreadDownloader {
         tempDirectory: URL,
         destinationDirectory: URL,
         maxRetries: Int,
+        enableDynamicStealing: Bool = true,
+        speedLimitBytesPerSec: Int64 = 0,
         onChunksInitialized: @escaping @Sendable ([ChunkProgress], Int64, Bool, String?, URL) async -> Void,
         onDownloadStarted: @escaping @Sendable ([ChunkProgress], Int64) async -> Void,
         onProgress: @escaping @Sendable ([ChunkProgress], Int64, Double) async -> Void,
@@ -143,7 +168,6 @@ final class MultiThreadDownloader {
         try fm.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
         try fm.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
 
-        // Guard against duplicating an already-finalized download
         if let existingPath = item.localFilePath,
            fm.fileExists(atPath: existingPath),
            let attrs = try? fm.attributesOfItem(atPath: existingPath),
@@ -159,9 +183,8 @@ final class MultiThreadDownloader {
         var resolvedFilename = item.filename
         var targetURL = item.resolvedURL ?? item.url
 
-        // If an interrupted merge is already in progress, skip probing/downloading and finish the merge directly
         if !chunks.isEmpty && hasPendingMerge(in: tempDirectory) {
-            let sorted = chunks.sorted { $0.id < $1.id }
+            let sorted = chunks.sorted { $0.startByte < $1.startByte }
             return try await finalizeMerge(
                 chunks: sorted,
                 totalBytes: totalBytes,
@@ -189,7 +212,6 @@ final class MultiThreadDownloader {
             await onChunksInitialized(chunks, totalBytes, supportsRange, item.hasCustomFilename ? nil : resolvedFilename, targetURL)
         }
 
-        // Reconcile chunk progress against actual .part files on disk
         for idx in chunks.indices {
             let partURL = tempDirectory.appendingPathComponent("chunk_\(chunks[idx].id).part")
             if let attrs = try? fm.attributesOfItem(atPath: partURL.path),
@@ -218,7 +240,6 @@ final class MultiThreadDownloader {
 
         let tracker = AtomicProgressTracker(chunks: chunks)
         let initialDownloaded = tracker.totalDownloaded()
-        // Always transition out of .probing into .downloading on both fresh and resumed downloads
         await onDownloadStarted(chunks, initialDownloaded)
 
         let pendingChunks = chunks.filter { !$0.isCompleted }
@@ -241,31 +262,46 @@ final class MultiThreadDownloader {
 
             defer { speedTask.cancel() }
 
-            let streamDelegate = ChunkStreamSession(maxConnections: 32)
+            let limiter = speedLimitBytesPerSec > 0 ? TokenBucketLimiter(rateBytesPerSec: speedLimitBytesPerSec) : nil
+            let streamDelegate = ChunkStreamSession(maxConnections: 32, limiter: limiter)
             defer { streamDelegate.invalidate() }
 
             try await withThrowingTaskGroup(of: Void.self) { group in
-                for chunk in pendingChunks {
+                func launchWorker(for initialChunk: ChunkProgress) {
                     group.addTask {
-                        try await self.downloadChunkWithRetry(
-                            chunk: chunk,
-                            url: targetURL,
-                            supportsRange: supportsRange,
-                            referer: item.referer,
-                            userAgent: item.userAgent,
-                            cookieHeader: item.cookieHeader,
-                            tempDirectory: tempDirectory,
-                            maxRetries: maxRetries,
-                            streamDelegate: streamDelegate,
-                            tracker: tracker
-                        )
+                        var currentChunk: ChunkProgress? = initialChunk
+                        while let chunk = currentChunk {
+                            try Task.checkCancellation()
+                            try await self.downloadChunkWithRetry(
+                                chunkId: chunk.id,
+                                supportsRange: supportsRange,
+                                url: targetURL,
+                                referer: item.referer,
+                                userAgent: item.userAgent,
+                                cookieHeader: item.cookieHeader,
+                                tempDirectory: tempDirectory,
+                                maxRetries: maxRetries,
+                                streamDelegate: streamDelegate,
+                                tracker: tracker
+                            )
+                            // Dynamic Chunk Stealing: bisect slow tail chunk if >= 2 MB remains
+                            if enableDynamicStealing && supportsRange {
+                                currentChunk = tracker.stealHalfOfLargestActiveChunk(minRemainingBytes: 2_097_152, cooldownSeconds: 1.5)
+                            } else {
+                                currentChunk = nil
+                            }
+                        }
                     }
+                }
+
+                for chunk in pendingChunks {
+                    launchWorker(for: chunk)
                 }
                 try await group.waitForAll()
             }
         }
 
-        let finalChunks = tracker.snapshot().sorted { $0.id < $1.id }
+        let finalChunks = tracker.snapshot().sorted { $0.startByte < $1.startByte }
         let finalDownloaded = tracker.totalDownloaded()
         await onProgress(finalChunks, finalDownloaded, 0)
 
@@ -279,10 +315,6 @@ final class MultiThreadDownloader {
         )
     }
 
-    /// Resumable, atomic, low-disk-space chunk merger.
-    /// Moves chunk_0 to a hidden `.merging.tmp` inside `tempDirectory`, appends remaining chunks in 2 MB
-    /// `autoreleasepool` blocks while deleting each merged `.part` immediately, and moves the finished
-    /// file atomically into `destinationDirectory` only once complete.
     func finalizeMerge(
         chunks: [ChunkProgress],
         totalBytes: Int64,
@@ -292,7 +324,7 @@ final class MultiThreadDownloader {
         onMerging: @escaping @Sendable (Double) async -> Void
     ) async throws -> URL {
         let fm = FileManager.default
-        let sorted = chunks.sorted { $0.id < $1.id }
+        let sorted = chunks.sorted { $0.startByte < $1.startByte }
         guard !sorted.isEmpty else {
             throw NSError(domain: "MultiThreadDownloader", code: 2, userInfo: [NSLocalizedDescriptionKey: "No chunks available to merge"])
         }
@@ -300,7 +332,6 @@ final class MultiThreadDownloader {
         await onMerging(0.0)
         try Task.checkCancellation()
 
-        // Fast path: single chunk — zero-copy atomic move
         if sorted.count == 1 {
             let singlePart = tempDirectory.appendingPathComponent("chunk_\(sorted[0].id).part")
             guard fm.fileExists(atPath: singlePart.path) else {
@@ -330,7 +361,6 @@ final class MultiThreadDownloader {
                 throw NSError(domain: "MultiThreadDownloader", code: 4, userInfo: [NSLocalizedDescriptionKey: "Incomplete merge state on disk; please retry download"])
             }
         } else {
-            // Fresh merge: promote chunk_0.part -> .merging.tmp in-place (zero extra disk copy for chunk 0)
             let chunk0URL = tempDirectory.appendingPathComponent("chunk_\(sorted[0].id).part")
             guard fm.fileExists(atPath: chunk0URL.path) else {
                 throw NSError(domain: "MultiThreadDownloader", code: 3, userInfo: [NSLocalizedDescriptionKey: "First chunk is missing on disk"])
@@ -352,7 +382,7 @@ final class MultiThreadDownloader {
         }
 
         var lastReportedBytes = bytesMerged
-        let reportIntervalBytes: Int64 = 16 * 1024 * 1024 // report every 16 MB
+        let reportIntervalBytes: Int64 = 16 * 1024 * 1024
 
         for idx in nextIndex..<sorted.count {
             try Task.checkCancellation()
@@ -362,24 +392,26 @@ final class MultiThreadDownloader {
                 throw NSError(domain: "MultiThreadDownloader", code: 5, userInfo: [NSLocalizedDescriptionKey: "Missing chunk \(chunk.id) during merge"])
             }
 
-            // Ensure exact write offset so an interrupted previous attempt never duplicates bytes
             let targetOffset = UInt64(max(0, chunk.startByte))
             try outHandle.truncate(atOffset: targetOffset)
             try outHandle.seek(toFileOffset: targetOffset)
             bytesMerged = chunk.startByte
 
             let inHandle = try FileHandle(forReadingFrom: partURL)
+            var remainingToCopy = chunk.totalBytes > 0 ? chunk.totalBytes : Int64.max
             var eof = false
-            while !eof {
+            while !eof && remainingToCopy > 0 {
                 try Task.checkCancellation()
                 var blockSize: Int64 = 0
                 try autoreleasepool {
-                    let data = try inHandle.read(upToCount: 2_097_152) ?? Data()
+                    let readLen = Int(min(Int64(2_097_152), remainingToCopy))
+                    let data = try inHandle.read(upToCount: readLen) ?? Data()
                     if data.isEmpty {
                         eof = true
                     } else {
                         try outHandle.write(contentsOf: data)
                         blockSize = Int64(data.count)
+                        remainingToCopy -= blockSize
                     }
                 }
                 bytesMerged += blockSize
@@ -390,7 +422,6 @@ final class MultiThreadDownloader {
             }
             try? inHandle.close()
 
-            // Checkpoint progress and free chunk space immediately
             try writeMergeNextIndex(idx + 1, to: mergeStateURL)
             try? fm.removeItem(at: partURL)
         }
@@ -398,7 +429,6 @@ final class MultiThreadDownloader {
         try? outHandle.synchronize()
         try? outHandle.close()
 
-        // Verify final merged file size before exposing in Documents/Downloads
         if expectedTotal > 0 {
             let finalSize = (try? fm.attributesOfItem(atPath: mergingURL.path)[.size] as? Int64) ?? 0
             guard finalSize == expectedTotal else {
@@ -430,9 +460,9 @@ final class MultiThreadDownloader {
     }
 
     private func downloadChunkWithRetry(
-        chunk: ChunkProgress,
-        url: URL,
+        chunkId: Int,
         supportsRange: Bool,
+        url: URL,
         referer: String?,
         userAgent: String?,
         cookieHeader: String?,
@@ -446,9 +476,7 @@ final class MultiThreadDownloader {
             try Task.checkCancellation()
             do {
                 try await downloadSingleChunk(
-                    chunkId: chunk.id,
-                    startByte: chunk.startByte,
-                    endByte: chunk.endByte,
+                    chunkId: chunkId,
                     supportsRange: supportsRange,
                     url: url,
                     referer: referer,
@@ -461,6 +489,9 @@ final class MultiThreadDownloader {
                 return
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let engineErr as DownloadEngineError {
+                // Never retry expired links; surface immediately for Refresh Link
+                throw engineErr
             } catch {
                 attempt += 1
                 if attempt > maxRetries {
@@ -475,8 +506,6 @@ final class MultiThreadDownloader {
 
     private func downloadSingleChunk(
         chunkId: Int,
-        startByte: Int64,
-        endByte: Int64,
         supportsRange: Bool,
         url: URL,
         referer: String?,
@@ -487,10 +516,13 @@ final class MultiThreadDownloader {
         tracker: AtomicProgressTracker
     ) async throws {
         let fm = FileManager.default
-        let partURL = tempDirectory.appendingPathComponent("chunk_\(chunkId).part")
-        let expectedChunkSize: Int64 = (endByte >= startByte) ? (endByte - startByte + 1) : -1
+        guard let initialChunk = tracker.chunk(for: chunkId) else { return }
+        let startByte = initialChunk.startByte
+        let initialEndByte = initialChunk.endByte
 
-        // Trust actual on-disk size before issuing range request
+        let partURL = tempDirectory.appendingPathComponent("chunk_\(chunkId).part")
+        let expectsPartialContent = supportsRange && initialEndByte >= startByte
+
         var alreadyDownloaded: Int64 = 0
         if fm.fileExists(atPath: partURL.path),
            let attrs = try? fm.attributesOfItem(atPath: partURL.path),
@@ -498,13 +530,14 @@ final class MultiThreadDownloader {
             alreadyDownloaded = diskSize
         }
 
-        if supportsRange && expectedChunkSize > 0 {
-            if alreadyDownloaded >= expectedChunkSize {
-                if alreadyDownloaded > expectedChunkSize, let h = try? FileHandle(forUpdating: partURL) {
-                    try? h.truncate(atOffset: UInt64(expectedChunkSize))
+        if expectsPartialContent {
+            let currentTargetSize = tracker.chunk(for: chunkId)?.totalBytes ?? initialChunk.totalBytes
+            if alreadyDownloaded >= currentTargetSize {
+                if alreadyDownloaded > currentTargetSize, let h = try? FileHandle(forUpdating: partURL) {
+                    try? h.truncate(atOffset: UInt64(currentTargetSize))
                     try? h.close()
                 }
-                tracker.setBytes(expectedChunkSize, for: chunkId)
+                tracker.setBytes(currentTargetSize, for: chunkId)
                 tracker.markCompleted(chunkId)
                 return
             }
@@ -513,12 +546,13 @@ final class MultiThreadDownloader {
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         applyHeaders(&request, referer: referer, userAgent: userAgent, cookieHeader: cookieHeader)
 
-        let expectsPartialContent = supportsRange && expectedChunkSize > 0
         if expectsPartialContent {
             let rangeStart = startByte + alreadyDownloaded
-            request.setValue("bytes=\(rangeStart)-\(endByte)", forHTTPHeaderField: "Range")
+            let currentEnd = tracker.chunk(for: chunkId)?.endByte ?? initialEndByte
+            request.setValue("bytes=\(rangeStart)-\(currentEnd)", forHTTPHeaderField: "Range")
         }
 
         if !fm.fileExists(atPath: partURL.path) {
@@ -536,23 +570,44 @@ final class MultiThreadDownloader {
             tracker.resetChunk(chunkId)
         }
 
-        try await streamDelegate.stream(request: request, requirePartialContent: expectsPartialContent && (startByte + alreadyDownloaded) > 0) { data in
-            try handle.write(contentsOf: data)
-            tracker.addBytes(Int64(data.count), to: chunkId)
+        var writtenInChunk = alreadyDownloaded
+
+        try await streamDelegate.stream(
+            request: request,
+            requirePartialContent: expectsPartialContent && (startByte + alreadyDownloaded) > 0
+        ) { data in
+            if expectsPartialContent {
+                // Dynamic Chunk Stealing clamp: if another worker bisected our endByte, stop cleanly at new boundary
+                let targetSize = tracker.chunk(for: chunkId)?.totalBytes ?? initialChunk.totalBytes
+                let remainingAllowed = targetSize - writtenInChunk
+                if remainingAllowed <= 0 {
+                    return true // stop stream cleanly
+                }
+                let slice = Int64(data.count) > remainingAllowed ? data.prefix(Int(remainingAllowed)) : data
+                try handle.write(contentsOf: slice)
+                writtenInChunk += Int64(slice.count)
+                tracker.setBytes(writtenInChunk, for: chunkId)
+                return writtenInChunk >= targetSize
+            } else {
+                try handle.write(contentsOf: data)
+                writtenInChunk += Int64(data.count)
+                tracker.addBytes(Int64(data.count), to: chunkId)
+                return false
+            }
         }
 
         try? handle.synchronize()
 
-        // Strictly verify received byte count before marking chunk complete
         if expectsPartialContent {
+            let expectedFinalSize = tracker.chunk(for: chunkId)?.totalBytes ?? initialChunk.totalBytes
             let finalSize = (try? fm.attributesOfItem(atPath: partURL.path)[.size] as? Int64) ?? 0
-            if finalSize < expectedChunkSize {
+            if finalSize < expectedFinalSize {
                 tracker.setBytes(finalSize, for: chunkId)
                 throw URLError(.networkConnectionLost)
             }
-            if finalSize > expectedChunkSize {
-                try handle.truncate(atOffset: UInt64(expectedChunkSize))
-                tracker.setBytes(expectedChunkSize, for: chunkId)
+            if finalSize > expectedFinalSize {
+                try handle.truncate(atOffset: UInt64(expectedFinalSize))
+                tracker.setBytes(expectedFinalSize, for: chunkId)
             }
         }
 
@@ -695,19 +750,54 @@ final class MultiThreadDownloader {
     }
 }
 
+final class TokenBucketLimiter: @unchecked Sendable {
+    private let lock = NSLock()
+    private let rateBytesPerSec: Double
+    private let burstBytes: Double
+    private var tokens: Double
+    private var lastRefill: Date
+
+    init(rateBytesPerSec: Int64) {
+        self.rateBytesPerSec = max(65_536.0, Double(rateBytesPerSec))
+        self.burstBytes = max(131_072.0, self.rateBytesPerSec * 0.5)
+        self.tokens = self.burstBytes
+        self.lastRefill = Date()
+    }
+
+    /// Consumes bytes and returns a non-zero delay (in seconds) if the caller should temporarily suspend reads.
+    func consume(bytes: Int) -> TimeInterval {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastRefill)
+        if elapsed > 0 {
+            tokens = min(burstBytes, tokens + elapsed * rateBytesPerSec)
+            lastRefill = now
+        }
+        tokens -= Double(bytes)
+        if tokens < 0 {
+            return min(1.5, (-tokens) / rateBytesPerSec)
+        }
+        return 0
+    }
+}
+
 private final class ChunkStreamSession: NSObject, URLSessionDataDelegate {
     private struct TaskHandler {
-        let onData: (Data) throws -> Void
+        let onData: (Data) throws -> Bool
         let requirePartialContent: Bool
         let continuation: CheckedContinuation<Void, Error>
         var failedError: Error?
+        var completedEarly: Bool = false
     }
 
     private let lock = NSLock()
     private var handlers: [Int: TaskHandler] = [:]
+    private let limiter: TokenBucketLimiter?
     private var session: URLSession!
 
-    init(maxConnections: Int) {
+    init(maxConnections: Int, limiter: TokenBucketLimiter? = nil) {
+        self.limiter = limiter
         super.init()
         let config = URLSessionConfiguration.default
         config.httpMaximumConnectionsPerHost = maxConnections
@@ -724,7 +814,8 @@ private final class ChunkStreamSession: NSObject, URLSessionDataDelegate {
         session.invalidateAndCancel()
     }
 
-    func stream(request: URLRequest, requirePartialContent: Bool = false, onData: @escaping (Data) throws -> Void) async throws {
+    /// Streams data; return `true` from `onData` to stop cleanly once a dynamically shrunk chunk boundary is reached.
+    func stream(request: URLRequest, requirePartialContent: Bool = false, onData: @escaping (Data) throws -> Bool) async throws {
         let task = session.dataTask(with: request)
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -733,7 +824,8 @@ private final class ChunkStreamSession: NSObject, URLSessionDataDelegate {
                     onData: onData,
                     requirePartialContent: requirePartialContent,
                     continuation: continuation,
-                    failedError: nil
+                    failedError: nil,
+                    completedEarly: false
                 )
                 lock.unlock()
                 task.resume()
@@ -754,6 +846,13 @@ private final class ChunkStreamSession: NSObject, URLSessionDataDelegate {
         lock.unlock()
 
         if let http = response as? HTTPURLResponse {
+            if http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 410 {
+                lock.lock()
+                handlers[dataTask.taskIdentifier]?.failedError = DownloadEngineError.linkExpired(statusCode: http.statusCode)
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
             if !(200...299).contains(http.statusCode) {
                 lock.lock()
                 handlers[dataTask.taskIdentifier]?.failedError = URLError(.badServerResponse)
@@ -783,7 +882,23 @@ private final class ChunkStreamSession: NSObject, URLSessionDataDelegate {
         guard let handler else { return }
 
         do {
-            try handler.onData(data)
+            let shouldStopCleanly = try handler.onData(data)
+            if shouldStopCleanly {
+                lock.lock()
+                handlers[dataTask.taskIdentifier]?.completedEarly = true
+                lock.unlock()
+                dataTask.cancel()
+                return
+            }
+            if let limiter {
+                let delay = limiter.consume(bytes: data.count)
+                if delay > 0.02 {
+                    dataTask.suspend()
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
+                        dataTask.resume()
+                    }
+                }
+            }
         } catch {
             lock.lock()
             handlers[dataTask.taskIdentifier]?.failedError = error
@@ -800,6 +915,8 @@ private final class ChunkStreamSession: NSObject, URLSessionDataDelegate {
 
         if let writeErr = handler.failedError {
             handler.continuation.resume(throwing: writeErr)
+        } else if handler.completedEarly {
+            handler.continuation.resume(returning: ())
         } else if let error {
             if (error as NSError).code == NSURLErrorCancelled {
                 handler.continuation.resume(throwing: CancellationError())
@@ -812,12 +929,22 @@ private final class ChunkStreamSession: NSObject, URLSessionDataDelegate {
     }
 }
 
-private final class AtomicProgressTracker: @unchecked Sendable {
+final class AtomicProgressTracker: @unchecked Sendable {
     private let lock = NSLock()
     private var chunks: [ChunkProgress]
+    private var lastStealAt: Date = .distantPast
+    private var nextChunkId: Int
 
     init(chunks: [ChunkProgress]) {
         self.chunks = chunks
+        self.nextChunkId = (chunks.map(\.id).max() ?? -1) + 1
+    }
+
+    func chunk(for id: Int) -> ChunkProgress? {
+        lock.lock()
+        let found = chunks.first(where: { $0.id == id })
+        lock.unlock()
+        return found
     }
 
     func setBytes(_ count: Int64, for id: Int) {
@@ -851,6 +978,53 @@ private final class AtomicProgressTracker: @unchecked Sendable {
             chunks[idx].isCompleted = true
         }
         lock.unlock()
+    }
+
+    /// Bisects the largest remaining active chunk (RFC 9110 inclusive bounds) for 5G dynamic chunk stealing.
+    func stealHalfOfLargestActiveChunk(minRemainingBytes: Int64, cooldownSeconds: TimeInterval) -> ChunkProgress? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let now = Date()
+        guard now.timeIntervalSince(lastStealAt) >= cooldownSeconds else { return nil }
+        guard chunks.count < 64 else { return nil }
+
+        var bestIdx: Int?
+        var bestRemaining: Int64 = 0
+
+        for idx in chunks.indices where !chunks[idx].isCompleted {
+            let total = chunks[idx].totalBytes
+            let remaining = total - chunks[idx].downloadedBytes
+            if remaining >= minRemainingBytes && remaining > bestRemaining {
+                bestRemaining = remaining
+                bestIdx = idx
+            }
+        }
+
+        guard let victimIdx = bestIdx else { return nil }
+        let victim = chunks[victimIdx]
+        let cursor = victim.startByte + victim.downloadedBytes
+        let remaining = (victim.endByte - cursor) + 1
+        guard remaining >= minRemainingBytes else { return nil }
+
+        let half = remaining / 2
+        let splitPoint = cursor + half
+        guard splitPoint > cursor && splitPoint <= victim.endByte else { return nil }
+
+        let oldEnd = victim.endByte
+        chunks[victimIdx].endByte = splitPoint - 1
+
+        let stolen = ChunkProgress(
+            id: nextChunkId,
+            startByte: splitPoint,
+            endByte: oldEnd,
+            downloadedBytes: 0,
+            isCompleted: false
+        )
+        nextChunkId += 1
+        chunks.append(stolen)
+        lastStealAt = now
+        return stolen
     }
 
     func totalDownloaded() -> Int64 {

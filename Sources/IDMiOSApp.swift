@@ -6,6 +6,29 @@ struct IDMiOSApp: App {
         WindowGroup {
             ContentView()
                 .preferredColorScheme(.dark)
+                .onOpenURL { incomingURL in
+                    handleIncomingURL(incomingURL)
+                }
         }
+    }
+
+    @MainActor
+    private func handleIncomingURL(_ incomingURL: URL) {
+        guard incomingURL.scheme?.lowercased() == "idmios" else { return }
+        guard let components = URLComponents(url: incomingURL, resolvingAgainstBaseURL: false),
+              let rawTarget = components.queryItems?.first(where: { $0.name == "url" })?.value,
+              let targetURL = URL(string: rawTarget),
+              let targetScheme = targetURL.scheme?.lowercased(),
+              targetScheme == "http" || targetScheme == "https" else {
+            return
+        }
+        let filename = components.queryItems?.first(where: { $0.name == "filename" })?.value
+        let referer = components.queryItems?.first(where: { $0.name == "referer" })?.value
+        DownloadManager.shared.enqueue(
+            url: targetURL,
+            filename: filename,
+            hasCustomFilename: !(filename?.isEmpty ?? true),
+            referer: referer
+        )
     }
 }
